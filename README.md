@@ -15,23 +15,23 @@ The validator produces:
 
 ## Key Validations
 
-### MRT Discovery & Mapping
+### Application Discovery & Mapping
 
-- Dynamic MRT Discovery
-- Reference vs Public MRT Matching
-- Unmatched MRT Detection
+- Dynamic Application Discovery
+- Reference vs Public Application Matching
+- Unmatched Application Detection
 - Additional Running Mule Service Review
 
 ### Service Validation
 
 - Service Status Verification
 - Startup Mode Validation
-- Service Account Validation
+- Service Account Validation & Cross-Server Account Comparison (`2A. SERVICE ACCOUNT COMPARISON`)
 
 ### Folder & Structure Validation
 
 - Java8
-- JConn_CPS
+- JConn_CPS (including subfolder count comparison)
 - Jconn_Automation
 - JDA
 - _SW
@@ -51,6 +51,8 @@ Validates and compares:
 - Anypoint Gatekeeper
 - Anypoint Base URI
 - JavaTmpDir
+- CPS Host (`-Dcps.host`)
+- CPS useLocalFiles (`-Dcps.useLocalFiles`)
 
 ### GGSVC Validation
 
@@ -122,6 +124,10 @@ FileNotFoundException
 
 ✅ Difference Detection
 
+✅ Exact Old → New Remediation Guidance (`REQUIRED CHANGES ON NEW SERVER`)
+
+✅ Prioritized Action Checklist (`MIGRATION ACTIONS REQUIRED`)
+
 ## Requirements
 
 ### PowerShell
@@ -183,7 +189,7 @@ P2PValidation_v80_<Customer>_<INC>.html
 ```text
 VALIDATION PASSED
 
-MRTs Matched            : 6/6
+Applications Matched    : 6/6
 Wrappers Matched        : 6/6
 Reference Differences   : 0
 Escalation Signatures   : 0
@@ -194,7 +200,7 @@ or
 ```text
 VALIDATION REVIEW REQUIRED
 
-MRTs Matched            : 1/2
+Applications Matched    : 1/2
 Wrappers Matched        : 0/1
 Reference Differences   : 2
 Escalation Signatures   : 0
