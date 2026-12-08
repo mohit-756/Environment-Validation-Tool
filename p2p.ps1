@@ -5,6 +5,9 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+$ToolVersion = "4.1"
+$RecentWindowHours = 24
+
 # ==========================================================
 # HELPER FUNCTIONS
 # ==========================================================
@@ -119,7 +122,16 @@ $script:WrapperPropertyKeys = @(
 $script:FixRecommendations = @()
 
 function Add-WrapperTable {
-    param($Report, $Title, [string[]]$OldContent, [string[]]$NewContent, [string]$AppName = "", [string]$WrapperPath = "")
+    param(
+        $Report,
+        $Title,
+        [string[]]$OldContent,
+        [string[]]$NewContent,
+        [string]$AppName = "",
+        [string]$WrapperPath = "",
+        [bool]$NewJmxListening = $false,
+        [bool]$SingleServerMode = $false
+    )
     
     $appLabel = if (-not [string]::IsNullOrWhiteSpace($AppName)) { $AppName } else { $Title }
 
@@ -130,29 +142,40 @@ function Add-WrapperTable {
     $oHas = ($OldContent -and $OldContent.Count -gt 0)
     $nHas = ($NewContent -and $NewContent.Count -gt 0)
 
-    if (-not $oHas -and -not $nHas) {
-        $Report.Add("[PASS] wrapper.conf not present on Old Server - Not Required on New Server.")
-        return $true
-    }
-    if ($oHas -and -not $nHas) {
-        $Report.Add("[FAIL] wrapper.conf present on Old Server but missing on New Server.")
-        $script:FixRecommendations += [PSCustomObject]@{
-            Application = $appLabel
-            Property    = "wrapper.conf"
-            OldValue    = "Present"
-            NewValue    = "Missing"
-            WrapperPath = $WrapperPath
-            SourceLine  = ""
-            Required    = "Restore wrapper.conf from Old Server"
+    if ($SingleServerMode) {
+        if (-not $nHas) {
+            $Report.Add("[WARNING] wrapper.conf was not found for this runtime.")
+            return $false
         }
-        return $false
-    }
-    if (-not $oHas -and $nHas) {
-        $Report.Add("[INFO] wrapper.conf found only on New Server.")
-        return $true
+    } else {
+        if (-not $oHas -and -not $nHas) {
+            $Report.Add("[PASS] wrapper.conf is not present on the Reference Server and is not required on the Target Server.")
+            return $true
+        }
+        if ($oHas -and -not $nHas) {
+            $Report.Add("[FAIL] wrapper.conf is present on the Reference Server but missing on the Target Server.")
+            $script:FixRecommendations += [PSCustomObject]@{
+                Application = $appLabel
+                Property    = "wrapper.conf"
+                OldValue    = "Present"
+                NewValue    = "Missing"
+                WrapperPath = $WrapperPath
+                SourceLine  = ""
+                Required    = "Restore wrapper.conf from Reference Server"
+            }
+            return $false
+        }
+        if (-not $oHas -and $nHas) {
+            $Report.Add("[INFO] wrapper.conf was found only on the Target Server.")
+            return $true
+        }
     }
 
-    $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "Property", "Old Server", "New Server", "Status"))
+    if ($SingleServerMode) {
+        $Report.Add(("{0,-28} {1,-24} {2}" -f "Property", "Configured Value", "Status"))
+    } else {
+        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "Property", "Reference", "Target", "Status"))
+    }
     $Report.Add(("-" * 58))
 
     $OldParsed = Parse-WrapperConf -Content $OldContent
@@ -160,6 +183,10 @@ function Add-WrapperTable {
     
     $keys = $script:WrapperPropertyKeys
     $allPassed = $true
+    if ($SingleServerMode) {
+        # Comparison differences must not fail single-server inventory.
+        $allPassed = $true
+    }
 
     foreach ($key in $keys) {
         $v1 = $OldParsed[$key]
@@ -193,11 +220,7 @@ function Add-WrapperTable {
             } elseif ($oPresent -and -not $nPresent) {
                 $status = "[FAIL]"
                 $allPassed = $false
-                $requiredHint = "-Dcps.host=9811"
-            } elseif ($nPresent -and $v2 -ne "9811") {
-                $status = "[FAIL]"
-                $allPassed = $false
-                $requiredHint = "-Dcps.host=9811"
+                $requiredHint = "Set value to $v1"
             } elseif ($oPresent -and $v1 -ne $v2) {
                 $status = "[FAIL]"
                 $allPassed = $false
@@ -229,6 +252,20 @@ function Add-WrapperTable {
             } else {
                 $status = "[PASS]"
             }
+        } elseif ($key -eq "AnypointGatekeeper") {
+            $oPresent = ($v1 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v1))
+            $nPresent = ($v2 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v2))
+            if (-not $oPresent -and -not $nPresent) {
+                $status = "[PASS]"
+            } elseif (-not $oPresent -and $nPresent) {
+                $status = "[INFO]"
+            } elseif ($oPresent -and $v1 -eq $v2) {
+                $status = "[PASS]"
+            } else {
+                $status = "[FAIL]"
+                $allPassed = $false
+                $requiredHint = if ($oPresent) { "Set value to $v1" } else { "Match Reference Server Configuration" }
+            }
         } else {
             if ($v1 -eq $v2) {
                 $status = "[PASS]"
@@ -243,7 +280,7 @@ function Add-WrapperTable {
             }
         }
 
-        if ($status -eq "[FAIL]") {
+        if (-not $SingleServerMode -and $status -eq "[FAIL]") {
             $sourceLine = ""
             if ($key -eq "CpsHost") {
                 $sourceLine = $OldParsed.CpsHostRaw
@@ -262,31 +299,48 @@ function Add-WrapperTable {
             }
         }
 
-        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f $key, $dispV1, $dispV2, $status))
+        if ($SingleServerMode) {
+            # In single-server mode, the configured value is inventory.
+            # It cannot be declared correct without a reference baseline.
+            $singleStatus = "[INFO]"
+            # These are known intrinsic checks.
+            if ($key -eq "JmxRemote") {
+                $singleStatus = if ($dispV2 -eq "Enabled") { "[PASS]" } else { "[INFO]" }
+            }
+            $Report.Add(("{0,-28} {1,-24} {2}" -f $key, $dispV2, $singleStatus))
+        } else {
+            $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f $key, $dispV1, $dispV2, $status))
+        }
     }
 
     if ($Title -match "GGSVC") {
-        $svcPresent = $NewParsed.MuleDeployApplications -eq "connect-config-service"
+        $svcPresent = ($NewParsed.MuleDeployApplications -eq "connect-config-service")
         $svcStatus  = if ($svcPresent) { "[PASS]" } else { "[FAIL]" }
 
-        $Report.Add(
-            ("{0,-22} {1,-14} {2,-14} {3}" -f
-            "MuleDeployApplications",
-            $(if ($OldParsed.MuleDeployApplications -eq "connect-config-service") { "Present" } else { "-" }),
-            $(if ($svcPresent) { "Present" } else { "Missing" }),
-            $svcStatus)
-        )
+        if ($SingleServerMode) {
+            $Report.Add(("{0,-28} {1,-24} {2}" -f "MuleDeployApplications", $(if ($svcPresent) { "connect-config-service" } else { $NewParsed.MuleDeployApplications }), $svcStatus))
+        } else {
+            $Report.Add(
+                ("{0,-22} {1,-14} {2,-14} {3}" -f
+                "MuleDeployApplications",
+                $(if ($OldParsed.MuleDeployApplications -eq "connect-config-service") { "Present" } else { "-" }),
+                $(if ($svcPresent) { "Present" } else { "Missing" }),
+                $svcStatus)
+            )
+        }
 
         if (-not $svcPresent) {
             $allPassed = $false
-            $script:FixRecommendations += [PSCustomObject]@{
-                Application = $appLabel
-                Property    = "MuleDeployApplications"
-                OldValue    = $OldParsed.MuleDeployApplications
-                NewValue    = $NewParsed.MuleDeployApplications
-                WrapperPath = $WrapperPath
-                SourceLine  = ""
-                Required    = "-Dmule.deploy.applications=connect-config-service"
+            if (-not $SingleServerMode) {
+                $script:FixRecommendations += [PSCustomObject]@{
+                    Application = $appLabel
+                    Property    = "MuleDeployApplications"
+                    OldValue    = $OldParsed.MuleDeployApplications
+                    NewValue    = $NewParsed.MuleDeployApplications
+                    WrapperPath = $WrapperPath
+                    SourceLine  = ""
+                    Required    = "-Dmule.deploy.applications=connect-config-service"
+                }
             }
         }
     }
@@ -294,24 +348,37 @@ function Add-WrapperTable {
     # JavaTmpDir presence check
     $oTmp = ($OldParsed.JavaTmpDir -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($OldParsed.JavaTmpDir))
     $nTmp = ($NewParsed.JavaTmpDir -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($NewParsed.JavaTmpDir))
-    if ($oTmp -and $nTmp) {
-        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Configured", "Configured", "[PASS]"))
-    } elseif (-not $oTmp -and -not $nTmp) {
-        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Not Set", "Not Set", "[PASS]"))
-    } elseif ($oTmp -and -not $nTmp) {
-        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Configured", "Missing", "[FAIL]"))
-        $allPassed = $false
-        $script:FixRecommendations += [PSCustomObject]@{
-            Application = $appLabel
-            Property    = "JavaTmpDir"
-            OldValue    = $OldParsed.JavaTmpDir
-            NewValue    = "Missing"
-            WrapperPath = $WrapperPath
-            SourceLine  = ""
-            Required    = "-Djava.io.tmpdir=$($OldParsed.JavaTmpDir)"
-        }
+    if ($SingleServerMode) {
+        $tmpValue = if ($nTmp) { $NewParsed.JavaTmpDir } else { "Not Set" }
+        # No comparison baseline exists in one-server mode.
+        $Report.Add(("{0,-28} {1,-24} {2}" -f "JavaTmpDir", $tmpValue, "[INFO]"))
     } else {
-        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Not Set", "Configured", "[INFO]"))
+        if ($oTmp -and $nTmp) {
+            $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Configured", "Configured", "[PASS]"))
+        } elseif (-not $oTmp -and -not $nTmp) {
+            $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Not Set", "Not Set", "[PASS]"))
+        } elseif ($oTmp -and -not $nTmp) {
+            $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Configured", "Missing", "[FAIL]"))
+            $allPassed = $false
+            $script:FixRecommendations += [PSCustomObject]@{
+                Application = $appLabel
+                Property    = "JavaTmpDir"
+                OldValue    = $OldParsed.JavaTmpDir
+                NewValue    = "Missing"
+                WrapperPath = $WrapperPath
+                SourceLine  = ""
+                Required    = "-Djava.io.tmpdir=$($OldParsed.JavaTmpDir)"
+            }
+        } else {
+            $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JavaTmpDir (Presence)", "Not Set", "Configured", "[INFO]"))
+        }
+    }
+
+    $jmxListenStat = if ($NewJmxListening) { "[PASS]" } else { "[WARNING]" }
+    if ($SingleServerMode) {
+        $Report.Add(("{0,-28} {1,-24} {2}" -f "JmxListening", $(if ($NewJmxListening) { "Listening" } else { "Not Listening" }), $jmxListenStat))
+    } else {
+        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JmxListening", "-", $(if ($NewJmxListening) { "Listening" } else { "Not Listening" }), $jmxListenStat))
     }
 
     return $allPassed
@@ -322,7 +389,7 @@ function Add-WrapperTable {
 # ==========================================================
 
 $CollectorScriptBlock = {
-    param([string]$Role)
+    param([string]$Role, [int]$RecentWindowHours = 24)
 
     function Find-Folder {
         param([string]$FolderName, [string]$PreferredDrive)
@@ -343,13 +410,19 @@ $CollectorScriptBlock = {
         return $null
     }
 
-    # 1. Discover all running Mule services for runtime and wrapper analysis
-    $runningSvcs = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
-                     Where-Object { $_.State -eq 'Running' -and $_.Name -like 'mule_ee_*' })
-
-    # 2. Comprehensive inventory of all Mule services on host (Running only)
-    $allMuleServicesRaw = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
-                            Where-Object { $_.State -eq 'Running' -and ($_.DisplayName -match 'Mule' -or $_.Name -match 'Mule') })
+    # Query running Windows Mule services once and reuse the result.
+    $allRunningServices = @(
+        Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.State -eq 'Running' -and
+            ($_.DisplayName -match 'Mule' -or $_.Name -match 'Mule')
+        }
+    )
+    $runningSvcs = @(
+        $allRunningServices |
+        Where-Object { $_.Name -like 'mule_ee_*' }
+    )
+    $allMuleServicesRaw = $allRunningServices
 
     $allMuleServices = @(
         foreach ($svc in $allMuleServicesRaw) {
@@ -428,7 +501,13 @@ $CollectorScriptBlock = {
         "ORA-", "Permission denied", "FileNotFoundException"
     )
     foreach ($pat in $CriticalPatterns) {
-        $criticalMap[$pat] = @{ Count = 0; Sample = ""; LogFile = "" }
+        $criticalMap[$pat] = @{
+            RecentCount     = 0
+            HistoricalCount = 0
+            Sample          = ""
+            LogFile         = ""
+            LastWriteTime   = $null
+        }
     }
 
     foreach ($svc in $runningSvcs) {
@@ -466,12 +545,36 @@ $CollectorScriptBlock = {
         $wrapContent = if ($wrapFile -and (Test-Path $wrapFile)) { @(Get-Content $wrapFile -ErrorAction SilentlyContinue) } else { @() }
 
         $jmxListening = $false
+        $colJmxPort   = "Missing"
+        $colRmiPort   = "Missing"
         try {
             foreach ($wl in $wrapContent) {
-                if ($wl -and $wl.Trim() -notmatch '^#' -and $wl -match '-Dcom\.sun\.management\.jmxremote\.port\s*=\s*(\d+)') {
-                    $jmxConn = Get-NetTCPConnection -LocalPort ([int]$matches[1]) -State Listen -ErrorAction SilentlyContinue
-                    if ($jmxConn) {
-                        $jmxListening = $true
+                if ($wl -and $wl.Trim() -notmatch '^#') {
+                    if ($colJmxPort -eq "Missing" -and $wl -match '-Dcom\.sun\.management\.jmxremote\.port\s*=\s*(\d+)') {
+                        $colJmxPort = $matches[1].Trim()
+                        $jmxConn = Get-NetTCPConnection -LocalPort ([int]$colJmxPort) -State Listen -ErrorAction SilentlyContinue
+                        if ($jmxConn) {
+                            $jmxListening = $true
+                        }
+                    }
+                    if ($colRmiPort -eq "Missing" -and $wl -match '-Dcom\.sun\.management\.jmxremote\.rmi\.port\s*=\s*(\d+)') {
+                        $colRmiPort = $matches[1].Trim()
+                    }
+                }
+            }
+        } catch {}
+
+        $CpsHostReachable = "Not Configured"
+        try {
+            foreach ($wl in $wrapContent) {
+                if ($wl -and $wl.Trim() -notmatch '^#' -and $wl -match '-Dcps\.host=(.+)') {
+                    $cpsHostTest = $matches[1].Trim().Trim('"').Trim("'")
+                    if (-not [string]::IsNullOrWhiteSpace($cpsHostTest)) {
+                        if (Test-Connection -ComputerName $cpsHostTest -Count 1 -Quiet -ErrorAction SilentlyContinue) {
+                            $CpsHostReachable = "Reachable"
+                        } else {
+                            $CpsHostReachable = "Not Reachable"
+                        }
                     }
                     break
                 }
@@ -481,12 +584,16 @@ $CollectorScriptBlock = {
         # Log & Critical Pattern Scanning (New Server Only - Strictly active *.log files, ignoring rollovers *.log.1)
         $logsExist = $false
         $logFilesCount = 0
+        $latestLogDate = $null
         if ($Role -in @('New', 'New Server')) {
             $logDir = if (-not [string]::IsNullOrWhiteSpace($runtimeRoot) -and (Test-Path $runtimeRoot)) { Join-Path $runtimeRoot "Mule\logs" } else { $null }
             $logDirExists = [bool]($logDir -and (Test-Path $logDir))
             $logFiles = if ($logDirExists) { @(Get-ChildItem $logDir -File -ErrorAction SilentlyContinue) } else { @() }
             $logFilesCount = $logFiles.Count
             $logsExist = ($logFilesCount -gt 0)
+            if ($logFiles) {
+                $latestLogDate = ($logFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime
+            }
             $appFolder = if ($runtimeRoot) { Split-Path $runtimeRoot -Leaf } else { "Unknown" }
 
             if ($logsExist) {
@@ -505,18 +612,21 @@ $CollectorScriptBlock = {
                     Select-Object -First 2
 
                 foreach ($log in $targetLogs) {
-                    $content    = Get-Content $log.FullName -Tail 500 -ErrorAction SilentlyContinue
-                    $errCount   = @($content | Select-String '\bERROR\b').Count
-                    $fatalCount = @($content | Select-String '\bFATAL\b').Count
-                    $exCount    = @($content | Select-String '\bException\b').Count
+                    $content     = Get-Content $log.FullName -Tail 500 -ErrorAction SilentlyContinue
+                    $isRecentLog = ($log.LastWriteTime -ge (Get-Date).AddHours(-$RecentWindowHours))
+                    $errCount    = @($content | Select-String '\bERROR\b').Count
+                    $fatalCount  = @($content | Select-String '\bFATAL\b').Count
+                    $exCount     = @($content | Select-String '\bException\b').Count
 
                     $logResults += [PSCustomObject]@{
-                        ServiceName = $svc.Name
-                        AppFolder   = $appFolder
-                        LogName     = $log.Name
-                        Errors      = $errCount
-                        Fatals      = $fatalCount
-                        Exceptions  = $exCount
+                        ServiceName     = $svc.Name
+                        AppFolder       = $appFolder
+                        LogName         = $log.Name
+                        Errors          = $errCount
+                        Fatals          = $fatalCount
+                        Exceptions      = $exCount
+                        LastWriteTime   = $log.LastWriteTime
+                        IsWithin24Hours = $isRecentLog
                     }
 
                     $actionableLines = @($content | Where-Object { $_ -match "\bERROR\b" -or $_ -match "\bFATAL\b" -or $_ -match "Caused by:" })
@@ -524,7 +634,12 @@ $CollectorScriptBlock = {
                         $matches = @($actionableLines | Select-String -Pattern $pat -SimpleMatch)
                         $hits = $matches.Count
                         if ($hits -gt 0) {
-                            $criticalMap[$pat].Count += $hits
+                            if ($isRecentLog) {
+                                $criticalMap[$pat].RecentCount += $hits
+                            } else {
+                                $criticalMap[$pat].HistoricalCount += $hits
+                            }
+                            $criticalMap[$pat].LastWriteTime = $log.LastWriteTime
                             if ([string]::IsNullOrWhiteSpace($criticalMap[$pat].Sample)) {
                                 $sampleLine = $matches[0].Line.Trim()
                                 if ($sampleLine.Length -gt 130) { $sampleLine = $sampleLine.Substring(0, 127) + "..." }
@@ -537,21 +652,38 @@ $CollectorScriptBlock = {
             }
         }
 
+        $muleRuntimeVersion = "Unknown"
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($runtimeRoot)) {
+                $muleCoreJar = Get-ChildItem "$runtimeRoot\Mule\lib\mule\mule-core-*.jar" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -match '^mule-core-\d' } |
+                    Select-Object -First 1
+                if ($muleCoreJar) {
+                    $muleRuntimeVersion = ($muleCoreJar.BaseName -replace '^mule-core-', '')
+                }
+            }
+        } catch {}
+
         $applications += [PSCustomObject]@{
-            ServiceName      = $svc.Name
-            State            = $svc.State
-            StartMode        = $svc.StartMode
-            DelayedAutoStart = $svc.DelayedAutoStart
-            StartName        = $svc.StartName
-            PathName         = $svc.PathName
-            RuntimeRoot      = $runtimeRoot
-            WrapperExists    = $wrapExists
-            WrapperLines     = $wrapContent
-            LogsExist        = $logsExist
-            LogFileCount     = $logFilesCount
-            TempExists       = $false
-            TempPath         = $null
-            JmxListening     = $jmxListening
+            ServiceName        = $svc.Name
+            State              = $svc.State
+            StartMode          = $svc.StartMode
+            DelayedAutoStart   = $svc.DelayedAutoStart
+            StartName          = $svc.StartName
+            PathName           = $svc.PathName
+            RuntimeRoot        = $runtimeRoot
+            MuleRuntimeVersion = $muleRuntimeVersion
+            WrapperExists      = $wrapExists
+            WrapperLines       = $wrapContent
+            LogsExist          = $logsExist
+            LogFileCount       = $logFilesCount
+            LatestLogDate      = $latestLogDate
+            TempExists         = $false
+            TempPath           = $null
+            JmxListening       = $jmxListening
+            JmxPort            = $colJmxPort
+            RmiPort            = $colRmiPort
+            CpsHostReachable   = $CpsHostReachable
         }
     }
 
@@ -563,13 +695,23 @@ $CollectorScriptBlock = {
         }
     }
 
+    $RootFolders = @()
+    if ($prefDrive) {
+        $driveRoot = if ($prefDrive -match '^[A-Za-z]:$') { "$prefDrive\" } else { $prefDrive }
+        $RootFolders = @(Get-ChildItem $driveRoot -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    }
+
     $folderPaths = @{}
     foreach ($f in @("Java8", "JConn_CPS", "Jconn_Automation", "JDA", "_SW")) {
         $folderPaths[$f] = Find-Folder -FolderName $f -PreferredDrive $prefDrive
     }
 
-    $cpsPath  = $folderPaths["JConn_CPS"]
-    $cpsCount = if ($cpsPath -and (Test-Path $cpsPath)) { @(Get-ChildItem $cpsPath -Directory -ErrorAction SilentlyContinue).Count } else { 0 }
+    $cpsPath    = $folderPaths["JConn_CPS"]
+    $cpsCount   = if ($cpsPath -and (Test-Path $cpsPath)) { @(Get-ChildItem $cpsPath -Directory -ErrorAction SilentlyContinue).Count } else { 0 }
+    $cpsFolders = @()
+    if ($cpsPath -and (Test-Path $cpsPath)) {
+        $cpsFolders = @(Get-ChildItem $cpsPath -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+    }
 
     $tempRootPath   = Find-Folder -FolderName "Temp" -PreferredDrive $prefDrive
     $tempRootExists = [bool]($tempRootPath -and (Test-Path $tempRootPath))
@@ -601,7 +743,7 @@ $CollectorScriptBlock = {
         $amqFolders += @(Get-ChildItem $sd -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "AMQ|ActiveMQ" } | Select-Object -ExpandProperty FullName)
     }
 
-    # ActiveMQ Listener Detection
+    # ActiveMQ Listener & Service Detection
     $AmqListeningPorts = @()
     foreach($Port in @(11080,31080,51080)){
         $listener = Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue
@@ -609,6 +751,18 @@ $CollectorScriptBlock = {
             $AmqListeningPorts += $Port
         }
     }
+    $amqServices = @(
+        Get-Service -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -match 'ActiveMQ' } |
+        ForEach-Object {
+            [PSCustomObject]@{
+                Name        = $_.Name
+                DisplayName = $_.DisplayName
+                Status      = $_.Status.ToString()
+                StartType   = $_.StartType.ToString()
+            }
+        }
+    )
 
     # Server sizing metrics (collected on both Old and New servers for parity)
     $cpuCount = (
@@ -638,6 +792,14 @@ $CollectorScriptBlock = {
     if (-not $disk) { $disk = Get-PSDrive -Name "C" -ErrorAction SilentlyContinue }
     $diskSizeGB = if ($disk) { [math]::Round(($disk.Used + $disk.Free) / 1GB, 2) } else { 0 }
 
+    $javaVer = try {
+        (java -version 2>&1 | Select-Object -First 1).ToString()
+    }
+    catch {
+        "Not Found"
+    }
+    $javaExe = (Get-Command java -ErrorAction SilentlyContinue).Source
+
     $newMetrics = @{
         CpuCount     = $cpuCount
         TotalMemGB   = $totalMemGB
@@ -647,15 +809,11 @@ $CollectorScriptBlock = {
         OSCaption    = $osCaption
         OSVersion    = $osVersion
         Architecture = $architecture
+        JavaVer      = $javaVer
+        JavaHome     = $env:JAVA_HOME
+        JavaExe      = $javaExe
     }
     if ($Role -in @('New', 'New Server')) {
-        $javaVer = try {
-            (java -version 2>&1 | Select-Object -First 1).ToString()
-        }
-        catch {
-            "Not Found"
-        }
-        $javaExe = (Get-Command java -ErrorAction SilentlyContinue).Source
         $cpu = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Measure-Object -Property LoadPercentage -Average).Average
         $os  = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
         $totalMem = if ($os) { $os.TotalVisibleMemorySize / 1MB } else { 0 }
@@ -666,32 +824,76 @@ $CollectorScriptBlock = {
         $criticalList = @()
         foreach ($pat in $CriticalPatterns) {
             $criticalList += [PSCustomObject]@{
-                Pattern = $pat
-                Count   = $criticalMap[$pat].Count
-                Sample  = $criticalMap[$pat].Sample
-                LogFile = $criticalMap[$pat].LogFile
+                Pattern         = $pat
+                RecentCount     = $criticalMap[$pat].RecentCount
+                HistoricalCount = $criticalMap[$pat].HistoricalCount
+                Sample          = $criticalMap[$pat].Sample
+                LogFile         = $criticalMap[$pat].LogFile
+                LastWriteTime   = $criticalMap[$pat].LastWriteTime
+            }
+        }
+
+        $SvcRestartInfo = @()
+        $eventCutoff    = (Get-Date).AddHours(-$RecentWindowHours)
+        $all7036Events  = @()
+        $eventQuerySucceeded = $false
+        $eventQueryMessage = ""
+        try {
+            $all7036Events = @(
+                Get-WinEvent -FilterHashtable @{
+                    LogName   = 'System'
+                    Id        = 7036
+                    StartTime = $eventCutoff
+                } -ErrorAction Stop
+            )
+            $eventQuerySucceeded = $true
+        } catch {
+            $all7036Events = @()
+            $eventQuerySucceeded = $false
+            $eventQueryMessage = $_.Exception.Message
+        }
+        foreach ($svcApp in $applications) {
+            $startEvents = @(
+                $all7036Events |
+                Where-Object {
+                    $_.Message -match [regex]::Escape($svcApp.ServiceName) -and
+                    $_.Message -match 'entered the running state'
+                }
+            )
+            $lastStart = if ($startEvents.Count -gt 0) {
+                ($startEvents | Sort-Object TimeCreated -Descending | Select-Object -First 1).TimeCreated
+            } else {
+                $null
+            }
+            $SvcRestartInfo += [PSCustomObject]@{
+                Service    = $svcApp.ServiceName
+                StartCount = $startEvents.Count
+                LastStart  = $lastStart
             }
         }
 
         $newMetrics = @{
-            CpuCount     = $cpuCount
-            TotalMemGB   = $totalMemGB
-            DiskSizeGB   = $diskSizeGB
-            HostName     = $hostName
-            FQDN         = $fqdn
-            OSCaption    = $osCaption
-            OSVersion    = $osVersion
-            Architecture = $architecture
-            JavaVer      = $javaVer
-            JavaHome     = $env:JAVA_HOME
-            JavaExe      = $javaExe
-            CPU          = [math]::Round($cpu, 0)
-            MemUsage     = $memUsage
-            FreeMem      = $freeMem
-            DiskFree     = $diskFree
-            DriveName    = if ($disk) { $disk.Name } else { "N/A" }
-            LogResults   = $logResults
-            CriticalList = $criticalList
+            CpuCount           = $cpuCount
+            TotalMemGB         = $totalMemGB
+            DiskSizeGB         = $diskSizeGB
+            HostName           = $hostName
+            FQDN               = $fqdn
+            OSCaption          = $osCaption
+            OSVersion          = $osVersion
+            Architecture       = $architecture
+            JavaVer            = $javaVer
+            JavaHome           = $env:JAVA_HOME
+            JavaExe            = $javaExe
+            CPU                = [math]::Round($cpu, 0)
+            MemUsage           = $memUsage
+            FreeMem            = $freeMem
+            DiskFree           = $diskFree
+            DriveName          = if ($disk) { $disk.Name } else { "N/A" }
+            LogResults         = $logResults
+            CriticalList       = $criticalList
+            ServiceRestartInfo  = $SvcRestartInfo
+            EventQuerySucceeded = $eventQuerySucceeded
+            EventQueryMessage   = $eventQueryMessage
         }
     }
 
@@ -702,10 +904,13 @@ $CollectorScriptBlock = {
         AllMuleServices        = $allMuleServices
         FolderPaths            = $folderPaths
         CPSCount               = $cpsCount
+        CPSFolders             = $cpsFolders
+        RootFolders            = $RootFolders
         TempRoot               = $tempRootExists
         TempRootPath           = $tempRootPath
         AmqFolders             = $amqFolders
         AmqListeningPorts      = $AmqListeningPorts
+        AmqServices            = $amqServices
         PrefDrive              = $prefDrive
         Metrics                = $newMetrics
     }
@@ -716,7 +921,7 @@ $CollectorScriptBlock = {
 # ==========================================================
 
 $form = New-Object System.Windows.Forms.Form -Property @{
-    Text            = "Environment Validation Tool v4"
+    Text            = "Environment Validation Tool v$ToolVersion"
     Size            = New-Object System.Drawing.Size(920, 680)
     StartPosition   = "CenterScreen"
     BackColor       = [System.Drawing.Color]::FromArgb(24, 24, 27)
@@ -727,7 +932,7 @@ $form = New-Object System.Windows.Forms.Form -Property @{
 }
 
 $lblHeader = New-Object System.Windows.Forms.Label -Property @{
-    Text      = "ENVIRONMENT VALIDATION TOOL v4"
+    Text      = "ENVIRONMENT VALIDATION TOOL v$ToolVersion"
     Location  = New-Object System.Drawing.Point(16, 12)
     AutoSize  = $true
     Font      = New-Object System.Drawing.Font("Segoe UI", 14, [System.Drawing.FontStyle]::Bold)
@@ -891,18 +1096,21 @@ $btnCopySummary.Add_Click({
         return
     }
     $d = $script:LastReportData
+    $scopeLines = if ($d.SingleServerMode) {
+        "Server      : $($d.NewServer)`r`nApplications Detected: $($d.NewData.Applications.Count)"
+    } else {
+        "Reference   : $($d.OldServer)`r`nTarget      : $($d.NewServer)`r`nApplications Matched : $($d.MatchedPairs.Count) / $($d.OldData.Applications.Count)"
+    }
     $summary = @"
 ==================================================
 ENVIRONMENT VALIDATION SUMMARY
 ==================================================
 Customer    : $($d.Customer)
-Old Server  : $($d.OldServer)
-New Server  : $($d.NewServer)
-Applications Matched: $($d.MatchedPairs.Count) / $($d.OldData.Applications.Count)
+$scopeLines
 Risk Level  : $($d.RiskLevel)
 Decision    : $($d.Recommendation)
 Failures    : $($d.FailCount)
-Criticals   : $($d.TotalCritical)
+Operational Findings: $($d.TotalCritical)
 Generated   : $($d.Timestamp)
 ==================================================
 "@
@@ -917,7 +1125,7 @@ $btnExportTxt.Add_Click({
     }
     try {
         $cust = if ($txtCustomer.Text.Trim()) { ($txtCustomer.Text.Trim() -replace '[^\w\-]', '_') } else { "Cust" }
-        $file = Join-Path $env:USERPROFILE ("Desktop\EnvValidation_v81_${cust}_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".txt")
+        $file = Join-Path $env:USERPROFILE ("Desktop\EnvValidation_v$($ToolVersion.Replace('.','_'))_${cust}_" + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.txt')
         $output.Text | Set-Content -Path $file -Encoding UTF8 -ErrorAction Stop
         [System.Windows.Forms.MessageBox]::Show("Text Report Saved:`n$file", "Export Complete") | Out-Null
     } catch {
@@ -937,9 +1145,18 @@ $btnRun.Add_Click({
     $NewServer = $txtNew.Text.Trim()
     $SelectedPlatform = if ($cmbPlatform.SelectedItem) { $cmbPlatform.SelectedItem.ToString() } else { "Windows" }
 
-    if (!$OldServer -or !$NewServer) {
-        [System.Windows.Forms.MessageBox]::Show("Enter both Old Server and New Server names.", "Missing Details") | Out-Null
+    if (!$OldServer -and !$NewServer) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Enter at least one server name. Enter both servers only when comparison is needed.",
+            "Missing Details"
+        ) | Out-Null
         return
+    }
+    $SingleServerMode = (-not $OldServer -or -not $NewServer)
+    if ($SingleServerMode) {
+        $TargetServer = if ($NewServer) { $NewServer } else { $OldServer }
+        $OldServer = $TargetServer
+        $NewServer = $TargetServer
     }
 
     if ($SelectedPlatform -eq "Linux") {
@@ -960,42 +1177,63 @@ $btnRun.Add_Click({
     $form.Refresh()
 
     $ValidationStart = Get-Date
+    $EvidenceID      = Get-Date -Format "yyyyMMddHHmmss"
     $Report = New-Object 'System.Collections.Generic.List[string]'
 
     try {
-        # BATCH 1: OLD SERVER
-        $OldData = Invoke-Command -ComputerName $OldServer -ErrorAction Stop -ScriptBlock $CollectorScriptBlock -ArgumentList "Old"
-        if ($null -eq $OldData) { throw "Old Server collection returned no data." }
+        if ($SingleServerMode) {
+            $NewData = Invoke-Command -ComputerName $NewServer -ErrorAction Stop -ScriptBlock $CollectorScriptBlock -ArgumentList "New", $RecentWindowHours
+            if ($null -eq $NewData) { throw "Server collection returned no data." }
+            # Reuse the same collected data. Do not connect to the same server twice.
+            $OldData = $NewData
+        } else {
+            $OldData = Invoke-Command -ComputerName $OldServer -ErrorAction Stop -ScriptBlock $CollectorScriptBlock -ArgumentList "Old", $RecentWindowHours
+            if ($null -eq $OldData) { throw "Reference Server collection returned no data." }
 
-        # BATCH 2: NEW SERVER
-        $NewData = Invoke-Command -ComputerName $NewServer -ErrorAction Stop -ScriptBlock $CollectorScriptBlock -ArgumentList "New"
-        if ($null -eq $NewData) { throw "New Server collection returned no data." }
+            $NewData = Invoke-Command -ComputerName $NewServer -ErrorAction Stop -ScriptBlock $CollectorScriptBlock -ArgumentList "New", $RecentWindowHours
+            if ($null -eq $NewData) { throw "Target Server collection returned no data." }
+        }
 
         $m = $NewData.Metrics
 
-        # DYNAMIC PAIRING (Strict matching - GGSVC != GGEP)
+        # Build processing pairs. Single-server mode uses target applications directly.
         $PairedApps = @()
         $MatchedNewSvcs = @()
+        $manualPairActive = $false
 
-        foreach ($pApp in $OldData.Applications) {
-            $pKey = Get-NormalizedAppKey -ServiceName $pApp.ServiceName -RuntimeRoot $pApp.RuntimeRoot
-            $newMatch = $NewData.Applications | Where-Object { 
-                (Get-NormalizedAppKey -ServiceName $_.ServiceName -RuntimeRoot $_.RuntimeRoot) -eq $pKey 
-            } | Select-Object -First 1
-
-            if ($newMatch) { $MatchedNewSvcs += $newMatch.ServiceName }
-            $PairedApps += [PSCustomObject]@{ Key = $pKey; OldApp = $pApp; NewApp = $newMatch }
-        }
-
-        foreach ($newApp in $NewData.Applications) {
-            if ($newApp.ServiceName -notin $MatchedNewSvcs) {
-                $nKey = Get-NormalizedAppKey -ServiceName $newApp.ServiceName -RuntimeRoot $newApp.RuntimeRoot
-                $PairedApps += [PSCustomObject]@{ Key = $nKey; OldApp = $null; NewApp = $newApp }
+        if ($SingleServerMode) {
+            foreach ($app in $NewData.Applications) {
+                $key = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
+                $PairedApps += [PSCustomObject]@{
+                    Key      = $key
+                    OldApp   = $app
+                    NewApp   = $app
+                    IsManual = $false
+                }
             }
-        }
+            $matchedPairs   = @($PairedApps)
+            $unmatchedCount = 0
+        } else {
+            foreach ($pApp in $OldData.Applications) {
+                $pKey = Get-NormalizedAppKey -ServiceName $pApp.ServiceName -RuntimeRoot $pApp.RuntimeRoot
+                $newMatch = $NewData.Applications | Where-Object {
+                    (Get-NormalizedAppKey -ServiceName $_.ServiceName -RuntimeRoot $_.RuntimeRoot) -eq $pKey
+                } | Select-Object -First 1
 
-        $matchedPairs   = @($PairedApps | Where-Object { $null -ne $_.OldApp -and $null -ne $_.NewApp })
-        $unmatchedCount = $PairedApps.Count - $matchedPairs.Count
+                if ($newMatch) { $MatchedNewSvcs += $newMatch.ServiceName }
+                $PairedApps += [PSCustomObject]@{ Key = $pKey; OldApp = $pApp; NewApp = $newMatch; IsManual = $false }
+            }
+
+            foreach ($newApp in $NewData.Applications) {
+                if ($newApp.ServiceName -notin $MatchedNewSvcs) {
+                    $nKey = Get-NormalizedAppKey -ServiceName $newApp.ServiceName -RuntimeRoot $newApp.RuntimeRoot
+                    $PairedApps += [PSCustomObject]@{ Key = $nKey; OldApp = $null; NewApp = $newApp; IsManual = $false }
+                }
+            }
+
+            $matchedPairs   = @($PairedApps | Where-Object { $null -ne $_.OldApp -and $null -ne $_.NewApp })
+            $unmatchedCount = $PairedApps.Count - $matchedPairs.Count
+        }
 
         $OldMRTs = @(
             $OldData.Applications |
@@ -1007,117 +1245,118 @@ $btnRun.Add_Click({
             Select-Object -ExpandProperty ServiceName
         )
 
-        # MANUAL COMPARISON OVERRIDE / FALLBACK
-        # Step 3 & 4: User selects Old Application from inventory and New Service from Running Mule Services list
-        $manualPairActive = $false
-        $hasManualInputs  = (-not [string]::IsNullOrWhiteSpace($txtManualOld.Text) -and -not [string]::IsNullOrWhiteSpace($txtManualNew.Text))
+        if (-not $SingleServerMode) {
+            # MANUAL COMPARISON OVERRIDE / FALLBACK
+            # Step 3 & 4: User selects Old Application from inventory and New Service from Running Mule Services list
+            $hasManualInputs = (-not [string]::IsNullOrWhiteSpace($txtManualOld.Text) -and -not [string]::IsNullOrWhiteSpace($txtManualNew.Text))
 
-        if ($hasManualInputs) {
-            $mOldRaw = $txtManualOld.Text.Trim()
-            $mNewRaw = $txtManualNew.Text.Trim()
+            if ($hasManualInputs) {
+                $mOldRaw = $txtManualOld.Text.Trim()
+                $mNewRaw = $txtManualNew.Text.Trim()
 
-            # Find Old Application from OldData.Applications
-            $mOldClean = $mOldRaw -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
-            $manualOld = $OldData.Applications | Where-Object {
-                $_.ServiceName -ieq $mOldRaw -or
-                ($_.ServiceName -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', '') -ieq $mOldClean
-            } | Select-Object -First 1
-
-            # Match directly from NewData.AllMuleServices by DisplayName or ServiceName
-            $manualService = $NewData.AllMuleServices | Where-Object {
-                $_.DisplayName -ieq $mNewRaw -or
-                $_.DisplayName -like "*$mNewRaw*" -or
-                $_.Name -ieq $mNewRaw -or
-                $_.ServiceName -ieq $mNewRaw
-            } | Select-Object -First 1
-
-            if ($manualOld -and $manualService) {
-                # Step 4: Direct Runtime Resolution - Use $manualService directly!
-                # Its RuntimeRoot, WrapperFile, WrapperLines were already discovered by the collector
-                $manualNew = $manualService
-
-                # If an existing entry in Applications matches ServiceName or RuntimeRoot, link it for logs
-                $appMatch = $NewData.Applications | Where-Object {
-                    $_.ServiceName -ieq $manualService.ServiceName -or
-                    ($manualService.RuntimeRoot -and $_.RuntimeRoot -ieq $manualService.RuntimeRoot)
+                # Find Old Application from OldData.Applications
+                $mOldClean = $mOldRaw -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
+                $manualOld = $OldData.Applications | Where-Object {
+                    $_.ServiceName -ieq $mOldRaw -or
+                    ($_.ServiceName -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', '') -ieq $mOldClean
                 } | Select-Object -First 1
 
-                if ($appMatch) {
-                    $manualNew = $appMatch
-                }
+                # Match directly from NewData.AllMuleServices by DisplayName or ServiceName
+                $manualService = $NewData.AllMuleServices | Where-Object {
+                    $_.DisplayName -ieq $mNewRaw -or
+                    $_.DisplayName -like "*$mNewRaw*" -or
+                    $_.Name -ieq $mNewRaw -or
+                    $_.ServiceName -ieq $mNewRaw
+                } | Select-Object -First 1
 
-                $manualKey = "$($manualOld.ServiceName) <-> $($manualService.DisplayName)"
-                $manualPairObj = [PSCustomObject]@{
-                    Key         = $manualKey
-                    OldApp      = $manualOld
-                    NewApp      = $manualNew
-                    DisplayName = $manualService.DisplayName
-                    IsManual    = $true
-                }
-                $matchedPairs     = @($manualPairObj)
-                $PairedApps       = @($manualPairObj)
-                $unmatchedCount   = 0
-                $manualPairActive = $true
-            }
-        }
+                if ($manualOld -and $manualService) {
+                    # Step 4: Direct Runtime Resolution - Use $manualService directly!
+                    # Its RuntimeRoot, WrapperFile, WrapperLines were already discovered by the collector
+                    $manualNew = $manualService
 
-        # STEP 2: NO AUTOMATIC APPLICATION MATCH FOUND (AND NO VALID MANUAL PAIR) -> STOP IMMEDIATELY
-        if ($matchedPairs.Count -eq 0 -and -not $manualPairActive) {
-            $Report.Clear()
-            $Report.Add("====================================================================================")
-            $Report.Add("[WARNING] AUTOMATIC MATCH NOT FOUND")
-            $Report.Add("====================================================================================")
-            $Report.Add("")
-            $Report.Add("STEP 1: Select Old Application")
-            $Report.Add("------------------------------------------------------------------------------------")
-            if ($OldMRTs.Count -eq 0) {
-                $Report.Add("  None detected")
-            } else {
-                foreach ($mrt in $OldMRTs) {
-                    $Report.Add("  $mrt")
-                }
-            }
+                    # If an existing entry in Applications matches ServiceName or RuntimeRoot, link it for logs
+                    $appMatch = $NewData.Applications | Where-Object {
+                        $_.ServiceName -ieq $manualService.ServiceName -or
+                        ($manualService.RuntimeRoot -and $_.RuntimeRoot -ieq $manualService.RuntimeRoot)
+                    } | Select-Object -First 1
 
-            $Report.Add("")
-            $Report.Add("STEP 2: Select New Running Mule Service")
-            $Report.Add("------------------------------------------------------------------------------------")
-            $newMuleList = if ($NewData.AllMuleServices) {
-                @($NewData.AllMuleServices | ForEach-Object { $_.DisplayName } | Where-Object { $_ } | Select-Object -Unique)
-            } elseif ($NewData.AdditionalMuleServices) {
-                @($NewData.AdditionalMuleServices)
-            } else {
-                @()
-            }
+                    if ($appMatch) {
+                        $manualNew = $appMatch
+                    }
 
-            if ($newMuleList.Count -eq 0) {
-                $Report.Add("  None detected")
-            } else {
-                foreach ($svcName in $newMuleList) {
-                    $Report.Add("  $svcName")
+                    $manualKey = "$($manualOld.ServiceName) <-> $($manualService.DisplayName)"
+                    $manualPairObj = [PSCustomObject]@{
+                        Key         = $manualKey
+                        OldApp      = $manualOld
+                        NewApp      = $manualNew
+                        DisplayName = $manualService.DisplayName
+                        IsManual    = $true
+                    }
+                    $matchedPairs     = @($manualPairObj)
+                    $PairedApps       = @($manualPairObj)
+                    $unmatchedCount   = 0
+                    $manualPairActive = $true
                 }
             }
 
-            $Report.Add("")
-            $Report.Add("STEP 3: Run Validation Again")
-            $Report.Add("------------------------------------------------------------------------------------")
-            if ($hasManualInputs) {
-                $Report.Add("  The entered values could not be matched:")
-                if (-not $manualOld) { $Report.Add("    - Old Application '$($txtManualOld.Text.Trim())' was not found in Old Server Applications.") }
-                if (-not $manualService) { $Report.Add("    - New Service '$($txtManualNew.Text.Trim())' was not found in Running Mule Services list.") }
+            # STEP 2: NO AUTOMATIC APPLICATION MATCH FOUND (AND NO VALID MANUAL PAIR) -> STOP IMMEDIATELY
+            if ($matchedPairs.Count -eq 0 -and -not $manualPairActive) {
+                $Report.Clear()
+                $Report.Add("====================================================================================")
+                $Report.Add("[WARNING] AUTOMATIC MATCH NOT FOUND")
+                $Report.Add("====================================================================================")
                 $Report.Add("")
-            }
-            $Report.Add("  Enter Old Application and New Service into the fields above, then click 'Run Validation'.")
-            $Report.Add("====================================================================================")
+                $Report.Add("STEP 1: Select Old Application")
+                $Report.Add("------------------------------------------------------------------------------------")
+                if ($OldMRTs.Count -eq 0) {
+                    $Report.Add("  None detected")
+                } else {
+                    foreach ($mrt in $OldMRTs) {
+                        $Report.Add("  $mrt")
+                    }
+                }
 
-            $output.Text = $Report -join [Environment]::NewLine
-            $progressBar.Value = 0
-            $progressBar.Visible = $false
-            $statusPill.Text = "[ MANUAL RESOLUTION REQUIRED ]"
-            $statusPill.BackColor = [System.Drawing.Color]::Gold
-            $statusPill.ForeColor = [System.Drawing.Color]::Black
-            $statusText.Text = "Waiting for manual Application & Service selection"
-            $script:LastReportData = $null
-            return
+                $Report.Add("")
+                $Report.Add("STEP 2: Select New Running Mule Service")
+                $Report.Add("------------------------------------------------------------------------------------")
+                $newMuleList = if ($NewData.AllMuleServices) {
+                    @($NewData.AllMuleServices | ForEach-Object { $_.DisplayName } | Where-Object { $_ } | Select-Object -Unique)
+                } elseif ($NewData.AdditionalMuleServices) {
+                    @($NewData.AdditionalMuleServices)
+                } else {
+                    @()
+                }
+
+                if ($newMuleList.Count -eq 0) {
+                    $Report.Add("  None detected")
+                } else {
+                    foreach ($svcName in $newMuleList) {
+                        $Report.Add("  $svcName")
+                    }
+                }
+
+                $Report.Add("")
+                $Report.Add("STEP 3: Run Validation Again")
+                $Report.Add("------------------------------------------------------------------------------------")
+                if ($hasManualInputs) {
+                    $Report.Add("  The entered values could not be matched:")
+                    if (-not $manualOld) { $Report.Add("    - Old Application '$($txtManualOld.Text.Trim())' was not found in Old Server Applications.") }
+                    if (-not $manualService) { $Report.Add("    - New Service '$($txtManualNew.Text.Trim())' was not found in Running Mule Services list.") }
+                    $Report.Add("")
+                }
+                $Report.Add("  Enter Old Application and New Service into the fields above, then click 'Run Validation'.")
+                $Report.Add("====================================================================================")
+
+                $output.Text = $Report -join [Environment]::NewLine
+                $progressBar.Value = 0
+                $progressBar.Visible = $false
+                $statusPill.Text = "[ MANUAL RESOLUTION REQUIRED ]"
+                $statusPill.BackColor = [System.Drawing.Color]::Gold
+                $statusPill.ForeColor = [System.Drawing.Color]::Black
+                $statusText.Text = "Waiting for manual Application & Service selection"
+                $script:LastReportData = $null
+                return
+            }
         }
 
         $RiskItems                  = @()
@@ -1125,8 +1364,13 @@ $btnRun.Add_Click({
         $OnlyOnOld                  = @()
         $OnlyOnNew                  = @()
         $RequiredMissingOnNew       = @()
-        $ValidationActions           = @()
+        $ValidationActions          = @()
         $script:FixRecommendations  = @()
+        $sectionFailures            = New-Object 'System.Collections.Generic.HashSet[string]'
+        $sectionWarnings            = New-Object 'System.Collections.Generic.HashSet[string]'
+        $distinctMrt                = @()
+        $wrapPassCount              = 0
+        $totalCritical              = 0
 
         # AMQ Plain URL Strings generated in main engine (No HTML, no anchor tags)
         $AmqUrls = @(
@@ -1139,34 +1383,19 @@ $btnRun.Add_Click({
         # REPORT BUILDING
         # ==========================================================
         $Report.Add("====================================================================================")
-        $Report.Add("ENVIRONMENT VALIDATION REPORT v4                       [MODE: STRICTLY READ-ONLY]")
+        $Report.Add(("ENVIRONMENT VALIDATION REPORT v{0,-21} [MODE: STRICTLY READ-ONLY]" -f $ToolVersion))
         $Report.Add("====================================================================================")
-        $Report.Add(("Customer  : {0}" -f $txtCustomer.Text))
-        $Report.Add(("Old Server: {0,-24} New Server: {1}" -f $OldServer, $NewServer))
+        $Report.Add(("Customer   : {0}" -f $txtCustomer.Text))
+        $Report.Add(("Evidence ID: {0}" -f $EvidenceID))
+        if ($SingleServerMode) {
+            $Report.Add(("Server     : {0} [Single-Server Validation]" -f $NewServer))
+        } else {
+            $Report.Add(("Reference  : {0,-24} Target: {1}" -f $OldServer, $NewServer))
+        }
         $Report.Add(("Date      : {0,-24} Changes   : 0 Files / 0 Services Modified" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
         $Report.Add(("Platform  : {0}" -f $SelectedPlatform))
-
-        # APPLICATION INVENTORY (Displayed only when auto-matched; skipped for manual comparison)
-        if (-not $manualPairActive) {
-            Add-ReportSection -Report $Report -Title "APPLICATION INVENTORY"
-
-            $Report.Add("Old Server Applications")
-            $Report.Add("-----------------------")
-            if ($OldMRTs.Count -eq 0) {
-                $Report.Add("None")
-            } else {
-                $OldMRTs | ForEach-Object { $Report.Add($_) }
-            }
-
-            $Report.Add("")
-            $Report.Add("New Server Applications")
-            $Report.Add("-----------------------")
-            if ($NewMRTs.Count -eq 0) {
-                $Report.Add("None")
-            } else {
-                $NewMRTs | ForEach-Object { $Report.Add($_) }
-            }
-        }
+        $Report.Add(("OS        : {0}" -f $NewData.Metrics.OSCaption))
+        $quickSummaryInsertIdx = $Report.Count
 
         # ENVIRONMENT INVENTORY
         Add-ReportSection -Report $Report -Title "ENVIRONMENT INVENTORY"
@@ -1174,7 +1403,6 @@ $btnRun.Add_Click({
         $svcCountInv = if ($NewData.AllMuleServices -and $NewData.AllMuleServices.Count -gt 0) { $NewData.AllMuleServices.Count } else { $NewData.Applications.Count }
         $Report.Add(("Platform         : {0}" -f $SelectedPlatform))
         $Report.Add(("Hostname         : {0}" -f $NewData.Metrics.HostName))
-        $Report.Add(("Operating System : {0}" -f $NewData.Metrics.OSCaption))
         $Report.Add(("Applications     : {0}" -f $NewData.Applications.Count))
         $Report.Add(("Services         : {0}" -f $svcCountInv))
         $Report.Add(("JConn_CPS Count  : {0}" -f $NewData.CPSCount))
@@ -1219,81 +1447,77 @@ $btnRun.Add_Click({
             $mappingSectionOk = $true
         } else {
             Add-ReportSection -Report $Report -Title "1. APPLICATION DISCOVERY & RUNTIME MAPPING"
-            $oldRunningCount = $OldData.Applications.Count
-            $newRunningCount = $NewData.Applications.Count
-            $discoveryStat   = if ($oldRunningCount -gt 0 -and $newRunningCount -gt 0 -and $unmatchedCount -eq 0) { "[PASS]" } elseif ($matchedPairs.Count -gt 0) { "[WARNING]" } else { "[FAIL]" }
-
-            $Report.Add(("Old Server Running Applications : {0}" -f $oldRunningCount))
-            $Report.Add(("New Server Running Applications : {0}" -f $newRunningCount))
-            $Report.Add(("Matched Applications            : {0}" -f $matchedPairs.Count))
-            $Report.Add(("Unmatched Applications          : {0}" -f $unmatchedCount))
-            $Report.Add(("-" * 84))
-
-            $mappingSectionOk = ($matchedPairs.Count -gt 0)
-            if ($PairedApps.Count -gt 0) {
-                foreach ($pair in $PairedApps) {
-                    $isMatched = ($null -ne $pair.OldApp -and $null -ne $pair.NewApp)
-                    $stat = if ($isMatched) { "[PASS]" } else { "[WARNING]" }
-
-                    if ($pair.OldApp -and $pair.NewApp) {
-                        $Report.Add(("{0}  Application Key: {1}" -f $stat, $pair.Key))
-                        $Report.Add(("  Old Server : {0,-24} -> {1}" -f $pair.OldApp.ServiceName, $pair.OldApp.RuntimeRoot))
-                        $Report.Add(("  New Server : {0,-24} -> {1}" -f $pair.NewApp.ServiceName, $pair.NewApp.RuntimeRoot))
-                    } elseif ($pair.OldApp -and -not $pair.NewApp) {
-                        $RiskItems += "Unmatched Application: $($pair.Key) (Present on Old Server, exact match not found on New Server)"
-                        $OnlyOnOld += "Application: $($pair.Key) ($($pair.OldApp.ServiceName))"
-                        $RequiredMissingOnNew += "Application: $($pair.Key)"
-                        $Report.Add(("{0}  Application Key: {1}" -f $stat, $pair.Key))
-                        $Report.Add(("  Old Server : {0,-24} -> {1}" -f $pair.OldApp.ServiceName, $pair.OldApp.RuntimeRoot))
-                        $Report.Add("  New Server : Exact Application Match Not Found")
-                    } else {
-                        $RiskItems += "Unmatched Application: $($pair.Key) (Found only on New Server)"
-                        $OnlyOnNew += "Application: $($pair.Key) ($($pair.NewApp.ServiceName))"
-                        $Report.Add(("[INFO]  Application Key: {0}" -f $pair.Key))
-                        $Report.Add("  Old Server : Not Found On Old Server")
-                        $Report.Add(("  New Server : {0,-24} -> {1}" -f $pair.NewApp.ServiceName, $pair.NewApp.RuntimeRoot))
+            if ($SingleServerMode) {
+                $detectedCount = $NewData.Applications.Count
+                $Report.Add("Applications Detected : $detectedCount")
+                $Report.Add(("-" * 84))
+                $mappingSectionOk = ($detectedCount -gt 0)
+                if ($mappingSectionOk) {
+                    $Report.Add("Status : [PASS]")
+                    $Report.Add("Running Mule applications detected successfully.")
+                    foreach ($app in $NewData.Applications) {
+                        $name = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
+                        $Report.Add(("  {0,-16} {1}" -f $name, $app.RuntimeRoot))
                     }
+                } else {
+                    $Report.Add("Status : [INFO]")
+                    $Report.Add("No running mule_ee_* applications were detected.")
                 }
             } else {
-                $mappingSectionOk = $false
-                $Report.Add("[FAIL] No running mule_ee_* services discovered on Old Server.")
-            }
-        }
-
-        # APPLICATION RUNTIME INVENTORY
-        Add-ReportSection -Report $Report -Title "APPLICATION RUNTIME INVENTORY"
-        if ($NewData.Applications.Count -gt 0) {
-            foreach ($app in $NewData.Applications) {
-                $appKeyInv = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
-                try {
-                    $wrapInv = if ($app.WrapperFile) {
-                        $app.WrapperFile
-                    } elseif ($app.RuntimeRoot) {
-                        "$($app.RuntimeRoot)\Mule\conf\wrapper.conf"
-                    } else {
-                        "Not Found"
+                $oldRunningCount = $OldData.Applications.Count
+                $newRunningCount = $NewData.Applications.Count
+                $Report.Add("Reference Server Running Applications : $oldRunningCount")
+                $Report.Add("Target Server Running Applications    : $newRunningCount")
+                $Report.Add("Matched Applications                  : $($matchedPairs.Count)")
+                $Report.Add("Unmatched Applications                : $unmatchedCount")
+                $Report.Add(("-" * 84))
+                $mappingSectionOk = ($matchedPairs.Count -gt 0 -and $unmatchedCount -eq 0)
+                if ($mappingSectionOk) {
+                    $Report.Add("Status : [PASS]")
+                    $Report.Add("All applications matched successfully.")
+                } else {
+                    $Report.Add("Status : [WARNING]")
+                    foreach ($pair in $PairedApps) {
+                        if ($pair.OldApp -and $pair.NewApp) {
+                            $Report.Add("[PASS] Application Key: $($pair.Key)")
+                        } elseif ($pair.OldApp) {
+                            $Report.Add("[FAIL] Missing on Target: $($pair.Key)")
+                            $RiskItems += "Application missing on Target: $($pair.Key)"
+                            $OnlyOnOld += "Application: $($pair.Key)"
+                            $RequiredMissingOnNew += "Application: $($pair.Key)"
+                        } else {
+                            $Report.Add("[INFO] Additional on Target: $($pair.Key)")
+                            $OnlyOnNew += "Application: $($pair.Key)"
+                        }
                     }
-                    $logsInv = if ($app.RuntimeRoot) {
-                        "$($app.RuntimeRoot)\Mule\logs"
-                    } else {
-                        "Not Found"
-                    }
-                } catch {
-                    $wrapInv = "Unknown"
-                    $logsInv = "Unknown"
                 }
-                $Report.Add($appKeyInv)
-                $Report.Add(("  Runtime : {0}" -f $app.RuntimeRoot))
-                $Report.Add(("  Wrapper : {0}" -f $wrapInv))
-                $Report.Add(("  Logs    : {0}" -f $logsInv))
-                $Report.Add("")
             }
-        } else {
-            $Report.Add("None detected.")
         }
 
-        # 2. NEW SERVER SERVICE CONFIGURATION & ACCOUNTS
-        Add-ReportSection -Report $Report -Title "2. NEW SERVER SERVICE & ACCOUNT VALIDATION"
+        # MRT RUNTIME INVENTORY
+        Add-ReportSection -Report $Report -Title "MRT RUNTIME INVENTORY"
+        $mrtVersions = @()
+        foreach ($app in $NewData.Applications) {
+            $appName = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
+            if ([string]::IsNullOrWhiteSpace($appName)) {
+                $appName = ($app.ServiceName -replace '^mule_ee_', '').Replace('-', '').ToUpperInvariant()
+            }
+            $ver = if (-not [string]::IsNullOrWhiteSpace($app.MuleRuntimeVersion)) { $app.MuleRuntimeVersion } else { "Unknown" }
+            $mrtVersions += $ver
+            $Report.Add(("{0,-18} MRT={1,-12} [INFO]" -f $appName, $ver))
+        }
+        $distinctMrt = @($mrtVersions | Where-Object { $_ -and $_ -ne "Unknown" } | Select-Object -Unique)
+        if ($distinctMrt.Count -gt 1) {
+            $Report.Add(("{0,-28} {1} [INFO]" -f "MRT Version Summary", ("Multiple versions detected: " + ($distinctMrt -join ', '))))
+        } elseif ($distinctMrt.Count -eq 1) {
+            $Report.Add(("{0,-28} {1} [PASS]" -f "MRT Version Summary", ("Consistent MRT version: " + $distinctMrt[0])))
+        } else {
+            $Report.Add(("{0,-28} {1} [INFO]" -f "MRT Version Summary", "MRT version not detected"))
+        }
+
+        # 2. TARGET SERVICE & ACCOUNT VALIDATION
+        $serviceTitle = if ($SingleServerMode) { "2. SERVICE & ACCOUNT ASSIGNMENT" } else { "2. TARGET SERVICE & ACCOUNT VALIDATION" }
+        Add-ReportSection -Report $Report -Title $serviceTitle
         $Report.Add(("{0,-20} {1,-10} {2,-15} {3,-28} {4}" -f "Service", "State", "Start Mode", "Logon Account", "Status"))
         $Report.Add(("-" * 84))
         $svcSectionOk = $true
@@ -1310,37 +1534,30 @@ $btnRun.Add_Click({
             $Report.Add("[FAIL] No running mule_ee_* services found on New Server.")
         }
 
-        # 2A. SERVICE ACCOUNT COMPARISON
-        Add-ReportSection -Report $Report -Title "2A. SERVICE ACCOUNT COMPARISON"
-        $Report.Add(
-            ("{0,-22} {1,-30} {2,-30} {3}" -f
-            "Service",
-            "Old Account",
-            "New Account",
-            "Status")
-        )
-        $Report.Add(("-" * 100))
+        $acctMismatch = 0
         foreach ($pair in $matchedPairs) {
-            if ($pair.OldApp -and $pair.NewApp) {
-                $oldAcct = $pair.OldApp.StartName
-                $newAcct = $pair.NewApp.StartName
-                $acctStatus = if ($oldAcct -eq $newAcct) {
-                    "[PASS]"
-                } else {
-                    "[INFO]"
-                }
-                $Report.Add(
-                    ("{0,-22} {1,-30} {2,-30} {3}" -f
-                    $pair.NewApp.ServiceName,
-                    $oldAcct,
-                    $newAcct,
-                    $acctStatus)
-                )
+            if ($pair.OldApp -and $pair.NewApp -and $pair.OldApp.StartName -ne $pair.NewApp.StartName) {
+                $acctMismatch++
             }
         }
+        $Report.Add("")
+        if ($SingleServerMode) {
+            $assigned = @($NewData.Applications | Where-Object { -not [string]::IsNullOrWhiteSpace($_.StartName) }).Count
+            $acctStat = if ($assigned -eq $NewData.Applications.Count) { "[PASS]" } else { "[FAIL]" }
+            $Report.Add("Service Account Assignment : $acctStat ($assigned/$($NewData.Applications.Count))")
+        } elseif ($acctMismatch -eq 0) {
+            $Report.Add("Service Account Differences : [PASS] None")
+        } else {
+            $Report.Add("Service Account Differences : [INFO] $acctMismatch difference(s)")
+        }
 
-        # 3. DIRECTORY, JCONN & TEMP STRUCTURE (OLD VS NEW)
-        Add-ReportSection -Report $Report -Title "3. DIRECTORY, JCONN & TEMP STRUCTURE (OLD VS NEW)"
+        # 3. DIRECTORY, JCONN & TEMP STRUCTURE
+        $directoryTitle = if ($SingleServerMode) {
+            "3. DIRECTORY, JCONN & TEMP STRUCTURE"
+        } else {
+            "3. DIRECTORY, JCONN & TEMP STRUCTURE (REFERENCE VS TARGET)"
+        }
+        Add-ReportSection -Report $Report -Title $directoryTitle
         $Report.Add(("{0,-32} {1,-42} {2}" -f "Component", "Validation Detail", "Status"))
         $Report.Add(("-" * 84))
         $folderSectionOk = $true
@@ -1349,17 +1566,25 @@ $btnRun.Add_Click({
             $oPath = if ($OldData.FolderPaths) { $OldData.FolderPaths[$folder] } else { $null }
             $nPath = if ($NewData.FolderPaths) { $NewData.FolderPaths[$folder] } else { $null }
 
-            if ($oPath -and $nPath) {
+            if ($SingleServerMode) {
+                if ($nPath) {
+                    $status = "[PASS]"
+                    $detail = "Present on selected server"
+                } else {
+                    $status = "[INFO]"
+                    $detail = "Not present on selected server"
+                }
+            } elseif ($oPath -and $nPath) {
                 $status = "[PASS]"
-                $detail = "Present on Old Server and New Server"
+                $detail = "Present on Reference and Target"
             } elseif (-not $oPath -and -not $nPath) {
                 $status = "[PASS]"
-                $detail = "Not Present On Old Server - Not Required"
+                $detail = "Not present on Reference - Not Required"
             } elseif ($oPath -and -not $nPath) {
                 $status = "[FAIL]"
-                $detail = "Present On Old Server But Missing On New Server"
+                $detail = "Present on Reference but missing on Target"
                 $folderSectionOk = $false
-                $RiskItems += "$folder missing on New Server"
+                $RiskItems += "$folder missing on Target"
                 $OnlyOnOld += "Folder: $folder"
                 $RequiredMissingOnNew += "Folder: $folder"
                 $script:FixRecommendations += [PSCustomObject]@{
@@ -1374,240 +1599,312 @@ $btnRun.Add_Click({
                 $ValidationActions += [PSCustomObject]@{
                     Severity = "FAIL"
                     Item     = "Folder: $folder"
-                    Action   = "Create Folder On New Server"
+                    Action   = "Create Folder On Target Server"
                 }
             } else {
                 $status = "[INFO]"
-                $detail = "Additional Component Found Only On New Server"
+                $detail = "Additional component on Target"
                 $OnlyOnNew += "Folder: $folder"
             }
             $Report.Add(("{0,-32} {1,-42} {2}" -f "Folder: $folder", $detail, $status))
         }
 
-        # JConn_CPS Subfolders
-        $oCps = ($OldData.CPSCount -gt 0)
-        $nCps = ($NewData.CPSCount -gt 0)
-        if ($oCps -and $nCps) {
-            $status = if ($OldData.CPSCount -eq $NewData.CPSCount) {
-                "[PASS]"
-            } else {
-                "[WARNING]"
-            }
-            $detail = "Old Count=$($OldData.CPSCount) | New Count=$($NewData.CPSCount)"
-            $Report.Add(
-                ("{0,-32} {1,-42} {2}" -f
-                "Subfolders: JConn_CPS",
-                $detail,
-                $status)
-            )
-        } elseif (-not $oCps -and -not $nCps) {
-            $Report.Add(("{0,-32} {1,-42} {2}" -f "Subfolders: JConn_CPS", "Not Present On Old Server - Not Required", "[PASS]"))
-        } elseif ($oCps -and -not $nCps) {
-            $folderSectionOk = $false
-            $Report.Add(("{0,-32} {1,-42} {2}" -f "Subfolders: JConn_CPS", "Populated On Old Server But Missing On New Server", "[FAIL]"))
-            $RiskItems += "JConn_CPS populated on Old Server but empty on New Server"
-            $OnlyOnOld += "Subfolders: JConn_CPS"
-            $RequiredMissingOnNew += "Subfolders: JConn_CPS"
-            $script:FixRecommendations += [PSCustomObject]@{
-                Application = "Infrastructure"
-                Property    = "Subfolders: JConn_CPS"
-                OldValue    = "Populated ($($OldData.CPSCount))"
-                NewValue    = "Missing"
-                WrapperPath = ""
-                SourceLine  = ""
-                Required    = "Migrate Subfolders From Old Server"
-            }
-            $ValidationActions += [PSCustomObject]@{
-                Severity = "FAIL"
-                Item     = "JConn_CPS Subfolders"
-                Action   = "Migrate Subfolders From Old Server"
-            }
-        } else {
-            $Report.Add(("{0,-32} {1,-42} {2}" -f "Subfolders: JConn_CPS", "Populated Only On New Server", "[INFO]"))
-            $OnlyOnNew += "Subfolders: JConn_CPS"
-        }
+        # JConn_CPS Subfolders & Temp Structure
+        if ($SingleServerMode) {
+            $Report.Add(("{0,-32} {1,-42} {2}" -f "Subfolders: JConn_CPS", "Count=$($NewData.CPSCount)", "[INFO]"))
 
-        # Temp Root Directory
-        $oTempRoot = $OldData.TempRoot
-        $nTempRoot = $NewData.TempRoot
-        if ($oTempRoot -and $nTempRoot) {
-            $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Present on Old Server and New Server", "[PASS]"))
-        } elseif (-not $oTempRoot -and -not $nTempRoot) {
-            $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Not Present On Old Server - Not Required", "[PASS]"))
-        } elseif ($oTempRoot -and -not $nTempRoot) {
-            $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Present On Old Server But Missing On New Server", "[WARNING]"))
-            $RiskItems += "Temp Root folder missing on New Server"
-            $OnlyOnOld += "Temp Root Directory"
-            $RequiredMissingOnNew += "Temp Root Directory"
-            $oldTempRootDisp = if ($OldData.TempRootPath) { $OldData.TempRootPath } else { "Temp Root" }
-            $script:FixRecommendations += [PSCustomObject]@{
-                Application = "Infrastructure"
-                Property    = "Temp Root Folder"
-                OldValue    = $oldTempRootDisp
-                NewValue    = "Missing"
-                WrapperPath = ""
-                SourceLine  = ""
-                Required    = "Create Temp Root Folder"
-            }
-            $ValidationActions += [PSCustomObject]@{
-                Severity = "WARNING"
-                Item     = "Temp Root Directory"
-                Action   = "Create Matching Temp Root Directory"
-            }
-        } else {
-            $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Found Only On New Server", "[INFO]"))
-            $OnlyOnNew += "Temp Root Directory"
-        }
+            $tempRootStat = if ($NewData.TempRoot) { "[PASS]" } else { "[INFO]" }
+            $tempRootText = if ($NewData.TempRoot) { "Present: $($NewData.TempRootPath)" } else { "Not detected" }
+            $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root", $tempRootText, $tempRootStat))
 
-        # Normalized Temp Folders
-        foreach ($pair in $matchedPairs) {
-            $oT = $pair.OldApp.TempExists
-            $nT = $pair.NewApp.TempExists
-            if ($oT -and $nT) {
-                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp: $($pair.Key)", "Present on Old Server and New Server", "[PASS]"))
-            } elseif (-not $oT -and -not $nT) {
-                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp: $($pair.Key)", "Not Present On Old Server - Not Required", "[PASS]"))
-            } elseif ($oT -and -not $nT) {
-                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp: $($pair.Key)", "Present On Old Server But Missing On New Server", "[WARNING]"))
-                $RiskItems += "Service temp folder missing for $($pair.Key) on New Server"
-                $OnlyOnOld += "Temp: $($pair.Key)"
-                $RequiredMissingOnNew += "Temp: $($pair.Key)"
-                $oldTempVal = if ($pair.OldApp.TempPath) { $pair.OldApp.TempPath } else { "Present" }
+            $tempApps = @($NewData.Applications | Where-Object { $_.TempExists } | ForEach-Object {
+                Get-NormalizedAppKey -ServiceName $_.ServiceName -RuntimeRoot $_.RuntimeRoot
+            })
+            $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Application Folders", "Detected=$($tempApps.Count)", "[INFO]"))
+            if ($tempApps.Count -gt 0) { $Report.Add("  Present: " + ($tempApps -join ', ')) }
+        } else {
+            $oCps = ($OldData.CPSCount -gt 0)
+            $nCps = ($NewData.CPSCount -gt 0)
+            if ($oCps -and $nCps) {
+                $status = if ($OldData.CPSCount -eq $NewData.CPSCount) {
+                    "[PASS]"
+                } else {
+                    "[WARNING]"
+                }
+                if ($OldData.CPSCount -ne $NewData.CPSCount) {
+                    $InfoItems += "JConn_CPS differs between Reference and Target: Reference=$($OldData.CPSCount), Target=$($NewData.CPSCount)"
+                }
+                $detail = "Old Count=$($OldData.CPSCount) | New Count=$($NewData.CPSCount)"
+                $Report.Add(
+                    ("{0,-32} {1,-42} {2}" -f
+                    "Subfolders: JConn_CPS",
+                    $detail,
+                    $status)
+                )
+            } elseif (-not $oCps -and -not $nCps) {
+                $Report.Add(("{0,-32} {1,-42} {2}" -f "Subfolders: JConn_CPS", "Not Present On Reference - Not Required", "[PASS]"))
+            } elseif ($oCps -and -not $nCps) {
+                $folderSectionOk = $false
+                $Report.Add(("{0,-32} {1,-42} {2}" -f "Subfolders: JConn_CPS", "Populated On Reference But Missing On Target", "[FAIL]"))
+                $RiskItems += "JConn_CPS populated on Reference Server but empty on Target Server"
+                $OnlyOnOld += "Subfolders: JConn_CPS"
+                $RequiredMissingOnNew += "Subfolders: JConn_CPS"
                 $script:FixRecommendations += [PSCustomObject]@{
-                    Application = $pair.Key
-                    Property    = "Temp Folder"
-                    OldValue    = $oldTempVal
+                    Application = "Infrastructure"
+                    Property    = "Subfolders: JConn_CPS"
+                    OldValue    = "Populated ($($OldData.CPSCount))"
                     NewValue    = "Missing"
                     WrapperPath = ""
                     SourceLine  = ""
-                    Required    = "Create Matching Temp Folder"
+                    Required    = "Migrate Subfolders From Reference Server"
+                }
+                $ValidationActions += [PSCustomObject]@{
+                    Severity = "FAIL"
+                    Item     = "JConn_CPS Subfolders"
+                    Action   = "Migrate Subfolders From Reference Server"
+                }
+            } else {
+                $Report.Add(("{0,-32} {1,-42} {2}" -f "Subfolders: JConn_CPS", "Populated Only On Target Server", "[INFO]"))
+                $OnlyOnNew += "Subfolders: JConn_CPS"
+            }
+
+            $oldCpsFolders = @($OldData.CPSFolders)
+            $newCpsFolders = @($NewData.CPSFolders)
+            $missingCPS = @($oldCpsFolders | Where-Object { $_ -and ($_ -notin $newCpsFolders) })
+            $extraCPS   = @($newCpsFolders | Where-Object { $_ -and ($_ -notin $oldCpsFolders) })
+            if ($missingCPS.Count -gt 0 -or $extraCPS.Count -gt 0) {
+                $Report.Add("")
+                $Report.Add("JCONN_CPS FOLDER NAME COMPARISON")
+                $Report.Add("----------------------------------------")
+                if ($missingCPS.Count -gt 0) {
+                    $Report.Add("Missing On Target:")
+                    $missingCPS | ForEach-Object { $Report.Add("  $_") }
+                    $InfoItems += "JConn_CPS folders missing on Target: " + ($missingCPS -join ", ")
+                }
+                if ($extraCPS.Count -gt 0) {
+                    $Report.Add("Extra On Target:")
+                    $extraCPS | ForEach-Object { $Report.Add("  $_") }
+                }
+            }
+
+            # Temp Root Directory
+            $oTempRoot = $OldData.TempRoot
+            $nTempRoot = $NewData.TempRoot
+            if ($oTempRoot -and $nTempRoot) {
+                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Present on Reference Server and Target Server", "[PASS]"))
+            } elseif (-not $oTempRoot -and -not $nTempRoot) {
+                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Not Present On Reference Server - Not Required", "[PASS]"))
+            } elseif ($oTempRoot -and -not $nTempRoot) {
+                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Present On Reference Server But Missing On Target Server", "[WARNING]"))
+                $RiskItems += "Temp Root folder missing on Target Server"
+                $OnlyOnOld += "Temp Root Directory"
+                $RequiredMissingOnNew += "Temp Root Directory"
+                $oldTempRootDisp = if ($OldData.TempRootPath) { $OldData.TempRootPath } else { "Temp Root" }
+                $script:FixRecommendations += [PSCustomObject]@{
+                    Application = "Infrastructure"
+                    Property    = "Temp Root Folder"
+                    OldValue    = $oldTempRootDisp
+                    NewValue    = "Missing"
+                    WrapperPath = ""
+                    SourceLine  = ""
+                    Required    = "Create Temp Root Folder"
                 }
                 $ValidationActions += [PSCustomObject]@{
                     Severity = "WARNING"
-                    Item     = "Temp Folder: $($pair.Key)"
-                    Action   = "Create Matching Temp Folder"
+                    Item     = "Temp Root Directory"
+                    Action   = "Create Matching Temp Root Directory"
                 }
             } else {
-                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp: $($pair.Key)", "Found Only On New Server", "[INFO]"))
-                $OnlyOnNew += "Temp: $($pair.Key)"
+                $Report.Add(("{0,-32} {1,-42} {2}" -f "Temp Root: Base Directory", "Found Only On Target Server", "[INFO]"))
+                $OnlyOnNew += "Temp Root Directory"
+            }
+
+            # Consolidated Temp Folders
+            $presentTempCount = @($matchedPairs | Where-Object { $_.NewApp -and $_.NewApp.TempExists }).Count
+            $expectedTempCount = @($matchedPairs | Where-Object { $_.OldApp -and $_.OldApp.TempExists }).Count
+            $missingTempApps = @($matchedPairs | Where-Object { $_.OldApp -and $_.OldApp.TempExists -and (-not $_.NewApp -or -not $_.NewApp.TempExists) })
+            if ($missingTempApps.Count -eq 0) {
+                $Report.Add(("{0,-32} Present={1} / Expected={2} [PASS]" -f "Temp Application Folders", $presentTempCount, $expectedTempCount))
+            } else {
+                $missingNames = ($missingTempApps | ForEach-Object { $_.Key }) -join ", "
+                $Report.Add(("{0,-32} Present={1} / Expected={2} (Missing: {3}) [WARNING]" -f "Temp Application Folders", $presentTempCount, $expectedTempCount, $missingNames))
+                foreach ($mp in $missingTempApps) {
+                    $RiskItems += "Service temp folder missing for $($mp.Key) on Target Server"
+                    $OnlyOnOld += "Temp: $($mp.Key)"
+                    $RequiredMissingOnNew += "Temp: $($mp.Key)"
+                    $oldTempVal = if ($mp.OldApp.TempPath) { $mp.OldApp.TempPath } else { "Present" }
+                    $script:FixRecommendations += [PSCustomObject]@{
+                        Application = $mp.Key
+                        Property    = "Temp Folder"
+                        OldValue    = $oldTempVal
+                        NewValue    = "Missing"
+                        WrapperPath = ""
+                        SourceLine  = ""
+                        Required    = "Create Matching Temp Folder"
+                    }
+                    $ValidationActions += [PSCustomObject]@{
+                        Severity = "WARNING"
+                        Item     = "Temp Folder: $($mp.Key)"
+                        Action   = "Create Matching Temp Folder"
+                    }
+                }
+            }
+
+            # ROOT FOLDER INVENTORY DIFFERENCES (Displayed only when non-ignored differences exist)
+            $IgnoredRootFolders = @("_Backups", "VSCode", "Software", "logs", "amqUtils")
+            $oldRootFolders = @($OldData.RootFolders | Where-Object { $_ -and $_ -notmatch '^JDAConnect-' -and $_ -notin $IgnoredRootFolders })
+            $newRootFolders = @($NewData.RootFolders | Where-Object { $_ -and $_ -notmatch '^JDAConnect-' -and $_ -notin $IgnoredRootFolders })
+            $missingFolders = @($oldRootFolders | Where-Object { $_ -and ($_ -notin $newRootFolders) })
+            $extraFolders   = @($newRootFolders | Where-Object { $_ -and ($_ -notin $oldRootFolders) })
+            if ($missingFolders.Count -gt 0 -or $extraFolders.Count -gt 0) {
+                Add-ReportSection -Report $Report -Title "ROOT FOLDER INVENTORY DIFFERENCES"
+                if ($missingFolders.Count -gt 0) {
+                    $Report.Add("[INFO] Present on Reference but not Target:")
+                    $missingFolders | ForEach-Object { $Report.Add("  - $_") }
+                    $InfoItems += "Root folders present on Reference but not Target: " + ($missingFolders -join ", ")
+                }
+                if ($extraFolders.Count -gt 0) {
+                    $Report.Add("[INFO] Additional on Target:")
+                    $extraFolders | ForEach-Object { $Report.Add("  - $_") }
+                    $InfoItems += "Additional root folders on Target: " + ($extraFolders -join ", ")
+                }
             }
         }
-
-        # 4. OPERATING SYSTEM VALIDATION
-        Add-ReportSection -Report $Report -Title "4. OPERATING SYSTEM VALIDATION"
-        $Report.Add(("Old Hostname : {0}" -f $OldData.Metrics.HostName))
-        $Report.Add(("New Hostname : {0}" -f $NewData.Metrics.HostName))
-        $Report.Add("")
-        $Report.Add(("Old FQDN     : {0}" -f $OldData.Metrics.FQDN))
-        $Report.Add(("New FQDN     : {0}" -f $NewData.Metrics.FQDN))
-        $Report.Add("")
-        $Report.Add(("Old OS       : {0}" -f $OldData.Metrics.OSCaption))
-        $Report.Add(("New OS       : {0}" -f $NewData.Metrics.OSCaption))
-        $Report.Add("")
-        $Report.Add(("Old Version  : {0}" -f $OldData.Metrics.OSVersion))
-        $Report.Add(("New Version  : {0}" -f $NewData.Metrics.OSVersion))
-        $Report.Add("")
-        $Report.Add(("Architecture : Old={0} | New={1}" -f $OldData.Metrics.Architecture, $NewData.Metrics.Architecture))
+        if ($NewData.TempRootPath -and $NewData.PrefDrive) {
+            $tempDrive = Split-Path $NewData.TempRootPath -Qualifier
+            $installDrive = $NewData.PrefDrive.TrimEnd('\')
+            if ($tempDrive -and $installDrive -and ($tempDrive -ne $installDrive)) {
+                $Report.Add(("{0,-32} Temp={1} Install={2} (Drive Mismatch) [WARNING]" -f "Temp / Install Drive", $tempDrive, $installDrive))
+                $RiskItems += "Temp folder drive ($tempDrive) differs from install drive ($installDrive)"
+            } else {
+                $Report.Add(("{0,-32} Temp={1} Install={2} [PASS]" -f "Temp / Install Drive", $tempDrive, $installDrive))
+            }
+        }
 
         # 4. ENVIRONMENT VALIDATION
         Add-ReportSection -Report $Report -Title "4. ENVIRONMENT VALIDATION"
         $Report.Add(("Java Version : {0}" -f $m.JavaVer))
         $Report.Add(("JAVA_HOME    : {0}  (Exe: {1})" -f $m.JavaHome, $m.JavaExe))
         $resStat = if ($m.CPU -lt 90 -and $m.MemUsage -lt 90 -and $m.DiskFree -gt 10) { "[PASS]" } else { "[WARNING]" }
-        $Report.Add(("Resources    : CPU: {0}% | Mem: {1}% ({2} GB Free) | Disk ({3}): {4} GB Free  {5}" -f $m.CPU, $m.MemUsage, $m.FreeMem, $m.DriveName, $m.DiskFree, $resStat))
-
-        # 4A. SERVER SIZING PARITY
-        Add-ReportSection -Report $Report -Title "4A. SERVER SIZING PARITY"
-        $cpuStatus = if ($OldData.Metrics.CpuCount -eq $NewData.Metrics.CpuCount) { "[PASS]" } else { "[WARNING]" }
-        $Report.Add(("CPU Logical Processors : Old={0} New={1} {2}" -f $OldData.Metrics.CpuCount, $NewData.Metrics.CpuCount, $cpuStatus))
-
-        $memStatus = if ($OldData.Metrics.TotalMemGB -eq $NewData.Metrics.TotalMemGB) { "[PASS]" } else { "[WARNING]" }
-        $Report.Add(("Memory (GB)            : Old={0} New={1} {2}" -f $OldData.Metrics.TotalMemGB, $NewData.Metrics.TotalMemGB, $memStatus))
-
-        $diskStatus = if ($OldData.Metrics.DiskSizeGB -eq $NewData.Metrics.DiskSizeGB) { "[PASS]" } else { "[WARNING]" }
-        $Report.Add(("Disk Size (GB)         : Old={0} New={1} {2}" -f $OldData.Metrics.DiskSizeGB, $NewData.Metrics.DiskSizeGB, $diskStatus))
+        $Report.Add(("Resources    : CPU: {0}% ({1} Logical CPUs) | Mem: {2}% ({3} / {4} GB Free) | Disk ({5}): {6} / {7} GB Free {8}" -f $m.CPU, $m.CpuCount, $m.MemUsage, $m.FreeMem, $m.TotalMemGB, $m.DriveName, $m.DiskFree, $m.DiskSizeGB, $resStat))
         
         $oAmq = ($OldData.AmqFolders.Count -gt 0)
         $nAmq = ($NewData.AmqFolders.Count -gt 0)
+        $amqSvc = $NewData.AmqServices | Select-Object -First 1
+        $amqListening = ($NewData.AmqListeningPorts.Count -gt 0)
         $amqOk = $true
-        if ($oAmq -and -not $nAmq) {
-            $RiskItems += "ActiveMQ present on Old Server but missing on New Server"
-            $OnlyOnOld += "ActiveMQ"
-            $RequiredMissingOnNew += "ActiveMQ"
-            $script:FixRecommendations += [PSCustomObject]@{
-                Application = "Infrastructure"
-                Property    = "ActiveMQ"
-                OldValue    = "Installed"
-                NewValue    = "Missing"
-                WrapperPath = ""
-                SourceLine  = ""
-                Required    = "Install & Start ActiveMQ on New Server"
-            }
-            $ValidationActions += [PSCustomObject]@{
-                Severity = "FAIL"
-                Item     = "ActiveMQ"
-                Action   = "Install and configure ActiveMQ on New Server"
-            }
-            $amqOk = $false
-        } elseif (-not $oAmq -and $nAmq) {
-            $OnlyOnNew += "ActiveMQ"
-        }
+        $amqStatus = "INFO"
 
-        # ACTIVE MQ VALIDATION
-        $Report.Add("")
-        $Report.Add("ACTIVE MQ VALIDATION")
-        $Report.Add("------------------------------------------------")
-        $instStatus = if ($nAmq) { "PASS" } elseif (-not $oAmq) { "NOT REQUIRED [PASS]" } else { "FAIL" }
-        $Report.Add(("Installed       : {0}" -f $instStatus))
-        $listenPortsStr = if ($NewData.AmqListeningPorts.Count -gt 0) { ($NewData.AmqListeningPorts -join ", ") } else { "None" }
-        $Report.Add(("Listener Ports  : {0}" -f $listenPortsStr))
-        $Report.Add("")
-        $Report.Add("Port Status")
-        $Report.Add("-----------")
-        foreach ($testPort in @(11080, 31080, 51080)) {
-            $portStatus = if ($NewData.AmqListeningPorts -contains $testPort) {
-                "PASS"
+        if ($SingleServerMode) {
+            if (-not $nAmq) {
+                $amqStatus = "INFO"
+            } elseif ($amqSvc -and $amqSvc.Status -eq 'Running' -and $amqListening) {
+                $amqStatus = "PASS"
             } else {
-                "NOT LISTENING"
+                $amqStatus = "WARNING"
+                $amqOk = $false
             }
-            $Report.Add(("  {0} : {1}" -f $testPort, $portStatus))
-        }
-        
-        $suggestedUrl = $null
-        $otherUrls = [System.Collections.Generic.List[string]]::new()
-        foreach ($u in $AmqUrls) {
-            $port = if ($u -match ':(\d+)/') { [int]$matches[1] } else { 0 }
-            if ($NewData.AmqListeningPorts -contains $port -and -not $suggestedUrl) {
-                $suggestedUrl = $u
+        } else {
+            if ($oAmq -and -not $nAmq) {
+                $amqStatus = "FAIL"
+                $amqOk = $false
+                $RiskItems += "ActiveMQ present on Reference but missing on Target"
+                $OnlyOnOld += "ActiveMQ"
+                $RequiredMissingOnNew += "ActiveMQ"
+                $script:FixRecommendations += [PSCustomObject]@{
+                    Application = "Infrastructure"
+                    Property    = "ActiveMQ"
+                    OldValue    = "Installed"
+                    NewValue    = "Missing"
+                    WrapperPath = ""
+                    SourceLine  = ""
+                    Required    = "Install & Start ActiveMQ on Target Server"
+                }
+                $ValidationActions += [PSCustomObject]@{
+                    Severity = "FAIL"
+                    Item     = "ActiveMQ"
+                    Action   = "Install and configure ActiveMQ on Target Server"
+                }
+            } elseif (-not $oAmq -and $nAmq) {
+                $amqStatus = "INFO"
+                $OnlyOnNew += "ActiveMQ"
+            } elseif ($nAmq -and $amqSvc -and $amqSvc.Status -eq 'Running' -and $amqListening) {
+                $amqStatus = "PASS"
+            } elseif ($nAmq) {
+                $amqStatus = "WARNING"
+                $amqOk = $false
             } else {
-                $otherUrls.Add($u)
+                $amqStatus = "PASS"
             }
         }
-        if (-not $suggestedUrl -and $AmqUrls.Count -gt 0) {
-            $suggestedUrl = $AmqUrls[0]
-            if ($otherUrls.Count -gt 0) { $otherUrls.RemoveAt(0) }
+
+        # ACTIVE MQ
+        $Report.Add("")
+        $Report.Add("ACTIVE MQ")
+        $Report.Add("----------------------------------------")
+        $Report.Add("Installed : " + $(if ($nAmq) { "YES" } else { "NO" }))
+        if ($amqSvc) {
+            $Report.Add("Service   : $($amqSvc.Name)")
+            $Report.Add("State     : $($amqSvc.Status)")
+        }
+        if ($amqListening) {
+            $Report.Add("Port      : $($NewData.AmqListeningPorts[0])")
+        }
+        $Report.Add("Status    : $amqStatus")
+
+        # PORT COLLISION ANALYSIS
+        Add-ReportSection -Report $Report -Title "PORT COLLISION ANALYSIS"
+        $collisionFound = $false
+
+        # JMX
+        $jmxGroups = $NewData.Applications |
+            Where-Object { $_.JmxPort -and $_.JmxPort -ne "Missing" } |
+            Group-Object JmxPort
+        foreach ($grp in $jmxGroups) {
+            if ($grp.Count -gt 1) {
+                $collisionFound = $true
+                $Report.Add("[FAIL] Duplicate JMX Port: $($grp.Name)")
+                foreach ($svc in $grp.Group) {
+                    $Report.Add("  $($svc.ServiceName)")
+                }
+                $RiskItems += "Duplicate JMX port detected: $($grp.Name)"
+                $ValidationActions += [PSCustomObject]@{ Severity = "FAIL"; Item = "JMX Port $($grp.Name)"; Action = "Assign a unique JMX port to each runtime" }
+            }
         }
 
-        $Report.Add("")
-        $detectedPort = if ($NewData.AmqListeningPorts.Count -gt 0) { $NewData.AmqListeningPorts[0] } else { "None" }
-        $Report.Add(("Detected Port   : {0}" -f $detectedPort))
-        $Report.Add("")
-        $Report.Add("Suggested URL   :")
-        if ($suggestedUrl) {
-            $Report.Add("  $suggestedUrl")
-        }
-        $Report.Add("")
-        $Report.Add("Other URLs")
-        $Report.Add("----------")
-        foreach ($u in $otherUrls) {
-            $Report.Add("  $u")
+        # RMI
+        $rmiGroups = $NewData.Applications |
+            Where-Object { $_.RmiPort -and $_.RmiPort -ne "Missing" } |
+            Group-Object RmiPort
+        foreach ($grp in $rmiGroups) {
+            if ($grp.Count -gt 1) {
+                $collisionFound = $true
+                $Report.Add("[FAIL] Duplicate RMI Port: $($grp.Name)")
+                foreach ($svc in $grp.Group) {
+                    $Report.Add("  $($svc.ServiceName)")
+                }
+                $RiskItems += "Duplicate RMI port detected: $($grp.Name)"
+                $ValidationActions += [PSCustomObject]@{ Severity = "FAIL"; Item = "RMI Port $($grp.Name)"; Action = "Assign a unique RMI port to each runtime" }
+            }
         }
 
-        # 4B. JMX LISTENER VALIDATION
-        Add-ReportSection -Report $Report -Title "4B. JMX LISTENER VALIDATION"
-        foreach ($pair in $matchedPairs) {
-            $jmxStat = if ($pair.NewApp.JmxListening) { "[PASS]" } else { "[WARNING]" }
-            $Report.Add(("{0,-20} {1}" -f $pair.Key, $jmxStat))
+        if (-not $collisionFound) {
+            $Report.Add("[PASS] No duplicate JMX or RMI ports detected")
+        }
+
+        # CPS PING REACHABILITY
+        Add-ReportSection -Report $Report -Title "CPS PING REACHABILITY"
+        $cpsConfiguredApps = @($NewData.Applications | Where-Object {
+            $_.CpsHostReachable -and $_.CpsHostReachable -ne "Not Configured"
+        })
+        if ($cpsConfiguredApps.Count -eq 0) {
+            $Report.Add("[INFO] CPS host is not configured in any runtime. Ping test is not applicable.")
+        } else {
+            foreach ($app in $cpsConfiguredApps) {
+                $name = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
+                $stat = if ($app.CpsHostReachable -eq 'Reachable') { '[PASS]' } else { '[INFO]' }
+                $Report.Add(("{0,-20} {1,-20} {2}" -f $name, $app.CpsHostReachable, $stat))
+            }
         }
 
         # 5. DYNAMIC WRAPPER CONFIGURATION TABLES
@@ -1632,113 +1929,146 @@ $btnRun.Add_Click({
                 "5.$idx WRAPPER CONFIGURATION : $($pair.Key) ($($pair.NewApp.ServiceName))"
             }
             $newWrapPath = if ($pair.NewApp.WrapperFile) { $pair.NewApp.WrapperFile } elseif ($pair.NewApp.RuntimeRoot) { "$($pair.NewApp.RuntimeRoot)\Mule\conf\wrapper.conf" } else { "" }
-            $wOk = Add-WrapperTable -Report $Report -Title $tableTitle -OldContent $pair.OldApp.WrapperLines -NewContent $pair.NewApp.WrapperLines -AppName $pair.Key -WrapperPath $newWrapPath
+            $wOk = Add-WrapperTable -Report $Report -Title $tableTitle -OldContent $pair.OldApp.WrapperLines -NewContent $pair.NewApp.WrapperLines -AppName $pair.Key -WrapperPath $newWrapPath -NewJmxListening ([bool]$pair.NewApp.JmxListening) -SingleServerMode $SingleServerMode
             if ($wOk) {
                 $wrapPassCount++
-            } else { 
+            } else {
                 $wrapperSectionOk = $false
-                $RiskItems += "Wrapper configuration mismatch on $($pair.Key)"
-                $ValidationActions += [PSCustomObject]@{
-                    Severity = "FAIL"
-                    Item     = "Wrapper: $($pair.Key)"
-                    Action   = "Review wrapper.conf differences"
+
+                # Add a generic wrapper action only when the comparison
+                # did not already produce an exact property-level fix.
+                $hasExactWrapperFix = @(
+                    $script:FixRecommendations |
+                    Where-Object { $_.Application -eq $pair.Key }
+                ).Count -gt 0
+
+                if (-not $hasExactWrapperFix) {
+                    $ValidationActions += [PSCustomObject]@{
+                        Severity = "FAIL"
+                        Item     = "Wrapper: $($pair.Key)"
+                        Action   = "Review wrapper.conf differences"
+                    }
                 }
             }
             $idx++
         }
 
-        # 6. ACTIONABLE LOG FINDINGS
-        Add-ReportSection -Report $Report -Title "6. ACTIONABLE LOG FINDINGS"
+        # 6. LOG ACTIVITY SUMMARY
+        Add-ReportSection -Report $Report -Title "6. LOG ACTIVITY SUMMARY"
         $actionableLogs = @($m.LogResults | Where-Object { $_.Errors -gt 0 -or $_.Exceptions -gt 0 -or $_.Fatals -gt 0 })
         if ($actionableLogs.Count -gt 0) {
             $Report.Add(("{0,-20} {1,-30} {2,-8} {3,-8} {4,-12} {5}" -f "Application", "Log File", "Errors", "Fatals", "Exceptions", "Status"))
             $Report.Add(("-" * 84))
             foreach ($lr in $actionableLogs) {
-                $Report.Add(("{0,-20} {1,-30} {2,-8} {3,-8} {4,-12} {5}" -f $lr.AppFolder, $lr.LogName, $lr.Errors, $lr.Fatals, $lr.Exceptions, "[WARNING]"))
+                $logRowStatus = if ($lr.Fatals -gt 0) { "[WARNING]" } else { "[INFO]" }
+                $Report.Add(("{0,-20} {1,-30} {2,-8} {3,-8} {4,-12} {5}" -f $lr.AppFolder, $lr.LogName, $lr.Errors, $lr.Fatals, $lr.Exceptions, $logRowStatus))
             }
         } else {
             $Report.Add("[PASS] All scanned application log files are clean (0 Errors, 0 Fatals, 0 Exceptions).")
         }
 
-        # 7. ESCALATION SIGNATURE ANALYSIS
-        Add-ReportSection -Report $Report -Title "7. ESCALATION SIGNATURE ANALYSIS"
+        # LOG FRESHNESS VALIDATION
+        Add-ReportSection -Report $Report -Title "LOG FRESHNESS VALIDATION"
+        $nowTime = Get-Date
+        foreach ($pair in $matchedPairs) {
+            $lastDate = $pair.NewApp.LatestLogDate
+            if ($null -ne $lastDate) {
+                $age = $nowTime - [datetime]$lastDate
+                $freshStatus = if ($age.TotalDays -gt 3) { "[WARNING]" } else { "[PASS]" }
+                $Report.Add(("{0,-15} Last Update: {1:yyyy-MM-dd HH:mm}  {2}" -f $pair.Key, [datetime]$lastDate, $freshStatus))
+            } else {
+                $Report.Add(("{0,-15} Last Update: {1,-16}  {2}" -f $pair.Key, "No Logs Found", "[WARNING]"))
+            }
+        }
+
+        # SERVICE START ACTIVITY - LAST 24 HOURS
+        Add-ReportSection -Report $Report -Title "SERVICE START ACTIVITY - LAST 24 HOURS"
+        if (-not $m.EventQuerySucceeded) {
+            $Report.Add("[INFO] Windows service-start event query was unavailable.")
+            if (-not [string]::IsNullOrWhiteSpace($m.EventQueryMessage)) {
+                $Report.Add("Reason: $($m.EventQueryMessage)")
+            }
+        } elseif ($m.ServiceRestartInfo -and @($m.ServiceRestartInfo).Count -gt 0) {
+            foreach ($svc in $m.ServiceRestartInfo) {
+                $startStat = if ($svc.StartCount -ge 3) { "[WARNING]" } elseif ($svc.StartCount -ge 1) { "[INFO]" } else { "[PASS]" }
+                $lastStartText = if ($svc.LastStart) { "LastStart=$($svc.LastStart.ToString('yyyy-MM-dd HH:mm:ss'))" } else { "LastStart=None" }
+                $Report.Add(("{0,-20} Starts(24h)={1,-3} {2,-32} {3}" -f $svc.Service, $svc.StartCount, $lastStartText, $startStat))
+            }
+        } else {
+            $Report.Add("[PASS] Event query succeeded. No matching service-start events were detected.")
+        }
+
+        # 7. OPERATIONAL FINDINGS
+        Add-ReportSection -Report $Report -Title "7. OPERATIONAL FINDINGS"
+        $Report.Add("[INFO] Active Log means the log file was updated within the last 24 hours. The individual matching line timestamp was not parsed.")
         $totalCritical = 0
         if ($m.CriticalList) {
             foreach ($item in $m.CriticalList) {
-                $totalCritical += $item.Count
-                $stat = if ($item.Count -gt 0) { "[WARNING]" } else { "[PASS]" }
-                $Report.Add(("{0,-26} Count: {1,-5} {2}" -f $item.Pattern, $item.Count, $stat))
-                if ($item.Count -gt 0) {
-                    if (-not [string]::IsNullOrWhiteSpace($item.LogFile)) { $Report.Add(("  Found In : {0}" -f $item.LogFile)) }
-                    if (-not [string]::IsNullOrWhiteSpace($item.Sample))  { $Report.Add(("  Sample   : {0}" -f $item.Sample)) }
+                $recentCnt = if ($null -ne $item.RecentCount) { [int]$item.RecentCount } else { 0 }
+                $histCnt = if ($null -ne $item.HistoricalCount) { [int]$item.HistoricalCount } else { 0 }
+                $totalCritical += $recentCnt
+                $stat = if ($recentCnt -gt 0 -or $histCnt -gt 0) { "[INFO]" } else { "[PASS]" }
+                $Report.Add(("{0,-26} Active Log: {1,-4} Older Log: {2,-5} {3}" -f $item.Pattern, $recentCnt, $histCnt, $stat))
+                if (($recentCnt -gt 0 -or $histCnt -gt 0) -and -not [string]::IsNullOrWhiteSpace($item.LogFile)) {
+                    $Report.Add(("  Latest File : {0}" -f $item.LogFile))
+                }
+                if (($recentCnt -gt 0 -or $histCnt -gt 0) -and -not [string]::IsNullOrWhiteSpace($item.Sample)) {
+                    $Report.Add(("  Sample      : {0}" -f $item.Sample))
                 }
             }
         }
         if ($totalCritical -gt 0) {
-            $RiskItems += "$totalCritical critical log signatures detected"
+            $InfoItems += "$totalCritical operational finding occurrence(s) detected in active log files"
         }
 
-        # 8. SERVER DIFFERENCES
-        Add-ReportSection -Report $Report -Title "8. SERVER DIFFERENCES"
-        $Report.Add("Only On Old Server:")
-        if ($OnlyOnOld.Count -eq 0) { $Report.Add("  None") } else { foreach ($item in $OnlyOnOld) { $Report.Add("  - $item") } }
-
-        $Report.Add("")
-        $Report.Add("Only On New Server:")
-        if ($OnlyOnNew.Count -eq 0) { $Report.Add("  None") } else { foreach ($item in $OnlyOnNew) { $Report.Add("  - $item") } }
-
-        $Report.Add("")
-        $Report.Add("Required On New Server (Missing):")
-        if ($RequiredMissingOnNew.Count -eq 0) { $Report.Add("  None") } else { foreach ($item in $RequiredMissingOnNew) { $Report.Add("  - $item") } }
-
-        # UNMATCHED APPLICATION ANALYSIS (Added when Old Server Application matching fails)
-        $unmatchedMrts = @($RequiredMissingOnNew | Where-Object { $_ -like 'Application:*' -or $_ -like 'MRT:*' })
-        if ($unmatchedMrts.Count -gt 0 -and -not $manualPairActive) {
-            Add-ReportSection `
-                -Report $Report `
-                -Title "UNMATCHED APPLICATION ANALYSIS"
-
-            foreach ($missing in $unmatchedMrts) {
-                $cleanMrt = $missing -replace '^(Application|MRT):\s*', ''
-                $Report.Add("")
-                $Report.Add("Old Server Application Not Matched")
-                $Report.Add("----------------------------------")
-                $Report.Add($cleanMrt)
-            }
-
+        # 8. ENVIRONMENT DIFFERENCES / COMPARISON STATUS
+        if ($SingleServerMode) {
+            Add-ReportSection -Report $Report -Title "8. COMPARISON STATUS"
+            $Report.Add("[INFO] Comparison was not performed because only one server was supplied.")
+        } else {
+            Add-ReportSection -Report $Report -Title "8. ENVIRONMENT DIFFERENCES"
+            $Report.Add("Only On Reference:")
+            if ($OnlyOnOld.Count -eq 0) { $Report.Add("  None") } else { $OnlyOnOld | ForEach-Object { $Report.Add("  - $_") } }
             $Report.Add("")
-            $Report.Add("Other Mule Services Found On New Server")
-            $Report.Add("---------------------------------------")
+            $Report.Add("Only On Target:")
+            if ($OnlyOnNew.Count -eq 0) { $Report.Add("  None") } else { $OnlyOnNew | ForEach-Object { $Report.Add("  - $_") } }
+            $Report.Add("")
+            $Report.Add("Required On Target:")
+            if ($RequiredMissingOnNew.Count -eq 0) { $Report.Add("  None") } else { $RequiredMissingOnNew | ForEach-Object { $Report.Add("  - $_") } }
+        }
 
-            if ($NewData.AdditionalMuleServices -and @($NewData.AdditionalMuleServices).Count -gt 0) {
-                foreach ($svc in $NewData.AdditionalMuleServices) {
-                    $Report.Add($svc)
+        # UNMATCHED APPLICATION ANALYSIS (Only in two-server mode when matching fails)
+        if (-not $SingleServerMode) {
+            $unmatchedMrts = @($RequiredMissingOnNew | Where-Object { $_ -like 'Application:*' -or $_ -like 'MRT:*' })
+            if ($unmatchedMrts.Count -gt 0 -and -not $manualPairActive) {
+                Add-ReportSection `
+                    -Report $Report `
+                    -Title "UNMATCHED APPLICATION ANALYSIS"
+
+                foreach ($missing in $unmatchedMrts) {
+                    $cleanMrt = $missing -replace '^(Application|MRT):\s*', ''
+                    $Report.Add("")
+                    $Report.Add("Reference Application Not Matched")
+                    $Report.Add("----------------------------------")
+                    $Report.Add($cleanMrt)
                 }
-            } else {
-                $Report.Add("None detected")
+
+                $Report.Add("")
+                $Report.Add("Other Mule Services Found On Target Server")
+                $Report.Add("------------------------------------------")
+
+                if ($NewData.AdditionalMuleServices -and @($NewData.AdditionalMuleServices).Count -gt 0) {
+                    foreach ($svc in $NewData.AdditionalMuleServices) {
+                        $Report.Add($svc)
+                    }
+                } else {
+                    $Report.Add("None detected")
+                }
+
+                $Report.Add("")
+                $Report.Add("Manual Review Recommended")
             }
-
-            $Report.Add("")
-            $Report.Add("Manual Review Recommended")
         }
-
-        # 9. VALIDATION SUMMARY
-        Add-ReportSection -Report $Report -Title "9. VALIDATION SUMMARY"
-        $FailCount = @($Report | Where-Object { $_ -match "\[FAIL\]" }).Count
-        
-        $riskLevel = "LOW"
-        if ($FailCount -ge 4) { $riskLevel = "HIGH" }
-        elseif ($FailCount -gt 0 -or $totalCritical -gt 0) { $riskLevel = "MEDIUM" }
-        elseif ($RiskItems.Count -gt 0) { $riskLevel = "LOW (WITH WARNINGS)" }
-
-        $Report.Add("HIGH RISK FINDINGS")
-        $Report.Add("------------------")
-        if ($RiskItems.Count -eq 0) { $Report.Add("None detected.") } else { foreach ($ri in $RiskItems) { $Report.Add(" - $ri") } }
-
-        $Report.Add("")
-        $Report.Add("OVERALL RISK LEVEL")
-        $Report.Add("------------------")
-        $Report.Add($riskLevel)
 
         # Log Warnings Summary
         $appWarningCount = @(
@@ -1746,98 +2076,88 @@ $btnRun.Add_Click({
             Select-Object -ExpandProperty AppFolder -Unique
         ).Count
 
-        # 10. ENVIRONMENT SUMMARY
-        Add-ReportSection -Report $Report -Title "10. ENVIRONMENT SUMMARY"
-        $Report.Add(("Old Server Running Applications : {0}" -f $OldData.Applications.Count))
-        $Report.Add(("New Server Running Applications : {0}" -f $NewData.Applications.Count))
-        $Report.Add(("Matched Applications            : {0}" -f $matchedPairs.Count))
-        $Report.Add(("Applications With Log Activity  : {0}" -f $appWarningCount))
-        $Report.Add(("Wrapper Matches                 : {0}/{1}" -f $wrapPassCount, $matchedPairs.Count))
-        $dynamicPropCount = if ($script:WrapperPropertyKeys) { $script:WrapperPropertyKeys.Count + 2 } else { 16 }
-        $Report.Add(("Wrapper Properties Checked        : {0}" -f $dynamicPropCount))
-        $Report.Add(("Service Matches                 : {0}/{1}" -f $NewData.Applications.Count, $NewData.Applications.Count))
-        $Report.Add(("Critical Errors Found           : {0}" -f $totalCritical))
-        $Report.Add(("Server Differences              : {0}" -f ($OnlyOnOld.Count + $OnlyOnNew.Count)))
+        if (-not $mappingSectionOk -and -not $SingleServerMode) { [void]$sectionFailures.Add('Application Mapping') }
+        if (-not $svcSectionOk) { [void]$sectionFailures.Add('Target Services') }
+        if (-not $folderSectionOk) { [void]$sectionFailures.Add('Folders and Temp') }
+        if (-not $wrapperSectionOk) { [void]$sectionFailures.Add('Wrapper Configuration') }
+        if ($collisionFound) { [void]$sectionFailures.Add('Port Collision') }
+        if (-not $amqOk) { [void]$sectionWarnings.Add('ActiveMQ') }
+        if ($resStat -match 'WARNING') { [void]$sectionWarnings.Add('Resources') }
+        if (@($m.ServiceRestartInfo | Where-Object { $_.StartCount -ge 3 }).Count -gt 0) { [void]$sectionWarnings.Add('Service Start Activity') }
 
-        # 11. REQUIRED CHANGES ON NEW SERVER
-        Add-ReportSection -Report $Report -Title "11. REQUIRED CHANGES ON NEW SERVER"
-        if ($script:FixRecommendations.Count -eq 0) {
-            $Report.Add("[PASS] No Changes Required")
+        $FailCount = $sectionFailures.Count
+        $warningCount = $sectionWarnings.Count
+
+        if ($SingleServerMode) {
+            $riskLevel = if ($FailCount -gt 0) { 'MEDIUM' } elseif ($warningCount -gt 0) { 'LOW (WITH OBSERVATIONS)' } else { 'LOW' }
+            $recommendation = if ($FailCount -gt 0) { 'ENVIRONMENT REVIEW REQUIRED' } elseif ($warningCount -gt 0 -or $InfoItems.Count -gt 0 -or $totalCritical -gt 0) { 'ENVIRONMENT HEALTHY WITH OBSERVATIONS' } else { 'ENVIRONMENT HEALTHY' }
         } else {
-            foreach ($fix in $script:FixRecommendations) {
-                $reqText = if ($fix.Required) { $fix.Required } else { "Match Old Server Configuration" }
-                $Report.Add("")
-                $Report.Add("Application : $($fix.Application)")
-                $Report.Add("Property    : $($fix.Property)")
-                $Report.Add("Old Server  : $($fix.OldValue)")
-                $Report.Add("New Server  : $($fix.NewValue)")
-                if ($fix.WrapperPath) {
-                    $Report.Add("Wrapper File: $($fix.WrapperPath)")
+            $riskLevel = if ($FailCount -ge 4) { 'HIGH' } elseif ($FailCount -gt 0) { 'MEDIUM' } elseif ($warningCount -gt 0) { 'LOW (WITH WARNINGS)' } else { 'LOW' }
+            $recommendation = if ($FailCount -gt 0) { 'VALIDATION REVIEW REQUIRED' } elseif ($warningCount -gt 0) { 'VALIDATION PASSED WITH WARNINGS' } elseif ($InfoItems.Count -gt 0 -or $totalCritical -gt 0) { 'VALIDATION PASSED WITH INFORMATION' } else { 'VALIDATION PASSED' }
+        }
+
+        Add-ReportSection -Report $Report -Title "9. FINDINGS & RECOMMENDED ACTIONS"
+        if ($ValidationActions.Count -eq 0 -and $script:FixRecommendations.Count -eq 0 -and $InfoItems.Count -eq 0 -and $RiskItems.Count -eq 0) {
+            $Report.Add("[PASS] No review actions required.")
+        } else {
+            foreach ($a in $ValidationActions) { $Report.Add("[$($a.Severity)] $($a.Item) - $($a.Action)") }
+            if (-not $SingleServerMode) {
+                foreach ($fix in $script:FixRecommendations) {
+                    $requiredText = if (-not [string]::IsNullOrWhiteSpace([string]$fix.Required)) {
+                        $fix.Required
+                    } else {
+                        "Match Reference configuration"
+                    }
+                    $Report.Add("[FAIL] $($fix.Application) / $($fix.Property): Reference='$($fix.OldValue)' Target='$($fix.NewValue)' | Required='$requiredText'")
                 }
-                if ($fix.SourceLine) {
-                    $Report.Add("Source Line : $($fix.SourceLine)")
-                }
-                $Report.Add("Required    : $reqText")
-                $Report.Add(("-" * 60))
             }
+            foreach ($ri in $RiskItems) { $Report.Add("[REVIEW] $ri") }
+            foreach ($ii in $InfoItems) { $Report.Add("[INFO] $ii") }
         }
 
-        # 12. VALIDATION ACTIONS REQUIRED
-        Add-ReportSection -Report $Report -Title "12. VALIDATION ACTIONS REQUIRED"
-        if ($ValidationActions.Count -eq 0) {
-            $Report.Add("[PASS] No actions required.")
-        } else {
-            foreach ($a in $ValidationActions) {
-                $Report.Add("")
-                $Report.Add("[$($a.Severity)] $($a.Item)")
-                $Report.Add("Action:")
-                $Report.Add("  $($a.Action)")
-                $Report.Add(("-" * 60))
-            }
-        }
-
-        # 13. VALIDATION DECISION MATRIX
-        Add-ReportSection -Report $Report -Title "13. VALIDATION DECISION MATRIX"
-        $Report.Add(("{0,-26} : {1}" -f "Application Discovery", $(if ($mappingSectionOk) { "PASS" } else { "FAIL" })))
-        $Report.Add(("{0,-26} : {1}" -f "New Server Services", $(if ($svcSectionOk) { "PASS" } else { "FAIL" })))
-        $Report.Add(("{0,-26} : {1}" -f "Folders & Temp", $(if ($folderSectionOk) { "PASS" } else { "FAIL" })))
-        $Report.Add(("{0,-26} : {1}" -f "Environment & Java", $(if ($resStat -match "PASS" -and $amqOk) { "PASS" } else { "WARNING" })))
-        $Report.Add(("{0,-26} : {1}" -f "Wrapper Configuration", $(if ($wrapperSectionOk) { "PASS" } else { "FAIL" })))
-        $Report.Add(("{0,-26} : {1}" -f "Escalation Signatures", $(if ($totalCritical -eq 0) { "PASS" } else { "WARNING" })))
-        
-        $recommendation = if ($FailCount -eq 0 -and $RiskItems.Count -eq 0) {
-            "VALIDATION PASSED"
-        } elseif ($FailCount -eq 0) {
-            "VALIDATION PASSED WITH WARNINGS"
-        } else {
-            "VALIDATION REVIEW REQUIRED"
-        }
-
+        Add-ReportSection -Report $Report -Title "10. FINAL VALIDATION RESULT"
+        $Report.Add(("{0,-28}: {1}" -f "Application Discovery", $(if ($mappingSectionOk) {'PASS'} else {'INFO'})))
+        $Report.Add(("{0,-28}: {1}" -f "Services", $(if ($svcSectionOk) {'PASS'} else {'FAIL'})))
+        $Report.Add(("{0,-28}: {1}" -f "Folders & Temp", $(if ($folderSectionOk) {'PASS'} else {'FAIL'})))
+        $Report.Add(("{0,-28}: {1}" -f "Environment & Java", $(if ($resStat -match 'PASS' -and $amqOk) {'PASS'} else {'WARNING'})))
+        $Report.Add(("{0,-28}: {1}" -f $(if ($SingleServerMode) {'Wrapper Inventory'} else {'Wrapper Comparison'}), $(if ($wrapperSectionOk) {'PASS'} else {'FAIL'})))
+        $Report.Add(("{0,-28}: {1}" -f "Operational Findings", $(if ($totalCritical -gt 0) {'INFO'} else {'PASS'})))
         $Report.Add("")
         $Report.Add("Decision")
         $Report.Add("--------")
         $Report.Add($recommendation)
-        $Report.Add("")
-        $Report.Add(("{0,-32}: {1}/{2}" -f "Applications Matched", $matchedPairs.Count, $OldData.Applications.Count))
-        $Report.Add(("{0,-32}: {1}/{2}" -f "Wrappers Matched", $wrapPassCount, $matchedPairs.Count))
-        $Report.Add(("{0,-32}: {1}" -f "Server Differences", ($OnlyOnOld.Count + $OnlyOnNew.Count)))
-        $Report.Add(("{0,-32}: {1}" -f "Escalation Signatures", $totalCritical))
 
-        # 14. FINAL SIGN-OFF
         $Duration = [math]::Round(((Get-Date) - $ValidationStart).TotalSeconds, 2)
-        $Report.Add("")
-        $Report.Add("====================================================================================")
-        $Report.Add(("VALIDATION SIGN-OFF                                      [DURATION: {0} SECONDS]" -f $Duration))
-        $Report.Add("====================================================================================")
-        $Report.Add(("  {0} Dynamic Application Discovery & Mapping" -f $(if ($mappingSectionOk) { "[OK]" } else { "[FAIL]" })))
-        $Report.Add(("  {0} New Server Services & Logon Accounts" -f $(if ($svcSectionOk) { "[OK]" } else { "[FAIL]" })))
-        $Report.Add(("  {0} Directory, JConn & Temp Structure (Old Server Baseline)" -f $(if ($folderSectionOk) { "[OK]" } else { "[FAIL]" })))
-        $Report.Add(("  {0} Environment & Java Validation" -f $(if ($resStat -match "PASS" -and $amqOk) { "[OK]" } else { "[WARNING]" })))
-        $Report.Add(("  {0} Wrapper Memory & JMX Configuration" -f $(if ($wrapperSectionOk) { "[OK]" } else { "[FAIL]" })))
-        $Report.Add(("  {0} Escalation Signatures ({1} Detected)" -f $(if ($totalCritical -eq 0) { "[OK]" } else { "[WARNING]" }), $totalCritical))
         $Report.Add("")
         $Report.Add(("FINAL RESULT : {0}" -f $recommendation))
         $Report.Add("====================================================================================")
+
+        # Insert QUICK SUMMARY at top (right after OS line) with finalized counts
+        $detectedMrtVersion = if ($distinctMrt.Count -eq 1) {
+            $distinctMrt[0]
+        } elseif ($distinctMrt.Count -gt 1) {
+            $distinctMrt -join ", "
+        } else {
+            "Unknown"
+        }
+        if ($SingleServerMode) {
+            $quickSummaryLines = [string[]]@('', 'QUICK SUMMARY', ('-' * 84),
+                ("Applications Detected : {0}" -f $NewData.Applications.Count),
+                ("MRT Version           : {0}" -f $detectedMrtVersion),
+                ("Wrappers Captured     : {0}/{1}" -f $wrapPassCount, $matchedPairs.Count),
+                ("Services Running      : {0}" -f $NewData.Applications.Count),
+                ("Operational Findings  : {0}" -f $totalCritical),
+                ("Decision              : {0}" -f $recommendation))
+        } else {
+            $quickSummaryLines = [string[]]@('', 'QUICK SUMMARY', ('-' * 84),
+                ("Applications Matched  : {0}/{1}" -f $matchedPairs.Count, $OldData.Applications.Count),
+                ("MRT Version           : {0}" -f $detectedMrtVersion),
+                ("Wrapper Match         : {0}/{1}" -f $wrapPassCount, $matchedPairs.Count),
+                ("Services Running      : {0}" -f $NewData.Applications.Count),
+                ("Operational Findings  : {0}" -f $totalCritical),
+                ("Decision              : {0}" -f $recommendation))
+        }
+        $Report.InsertRange($quickSummaryInsertIdx, $quickSummaryLines)
 
         $output.Text = $Report -join [Environment]::NewLine
         $progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
@@ -1857,6 +2177,10 @@ $btnRun.Add_Click({
             Customer             = $txtCustomer.Text
             OldServer            = $OldServer
             NewServer            = $NewServer
+            SingleServerMode     = $SingleServerMode
+            DistinctMrt          = $distinctMrt
+            WarningCount         = $warningCount
+            InfoItems            = $InfoItems
             Duration             = $Duration
             Timestamp            = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
             MatchedPairs         = $matchedPairs
@@ -1921,7 +2245,7 @@ $btnExportHtml.Add_Click({
         $data = $script:LastReportData
         $m    = $data.Metrics
         $cust = if ($data.Customer.Trim()) { ($data.Customer.Trim() -replace '[^\w\-]', '_') } else { "Cust" }
-        $file = Join-Path $env:USERPROFILE ("Desktop\EnvValidation_v81_${cust}_" + (Get-Date -Format "yyyyMMdd_HHmmss") + ".html")
+        $file = Join-Path $env:USERPROFILE ("Desktop\EnvValidation_v$($ToolVersion.Replace('.','_'))_${cust}_" + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.html')
         
         $recClass = "badge-ok"
         if ($data.Recommendation -match "WARNINGS") { $recClass = "badge-warn" }
@@ -1933,17 +2257,19 @@ $btnExportHtml.Add_Click({
 
         # Smart Action Box
         $actionItems = @()
-        $critFound = @($m.CriticalList | Where-Object { $_.Count -gt 0 })
+        $critFound = @($m.CriticalList | Where-Object { $_.RecentCount -gt 0 -or $_.HistoricalCount -gt 0 })
         if ($critFound.Count -gt 0) {
             foreach ($c in $critFound) {
                 $loc = if ($c.LogFile) { " (Found In: $($c.LogFile))" } else { "" }
                 $actionItems += "Review <strong>$($c.Pattern)</strong> occurrences$loc"
             }
         } else {
-            $actionItems += "<span style='color:#34d399;'>&check; No Escalation Signatures Detected</span>"
+            $actionItems += "<span style='color:#34d399;'>&check; No Operational Findings Detected</span>"
         }
         if (-not $data.WrapperOk) {
-            $actionItems += "Review wrapper.conf property discrepancies flagged in Section 5 &amp; Section 11"
+            if (-not $data.FixRecommendations -or @($data.FixRecommendations).Count -eq 0) {
+                $actionItems += "Review wrapper.conf discrepancies in Section 5 and the Remediation tab"
+            }
         } else {
             $actionItems += "<span style='color:#34d399;'>&check; No Wrapper Issues Detected</span>"
         }
@@ -1954,10 +2280,20 @@ $btnExportHtml.Add_Click({
                 $maBadge = if ($ma.Severity -eq "FAIL") { "<span style='color:#f87171;font-weight:800;'>[FAIL]</span>" } else { "<span style='color:#fbbf24;font-weight:800;'>[WARN]</span>" }
                 $actionItems += "$maBadge $($ma.Item) &rarr; $($ma.Action)"
             }
+        }
+        if ($data.FixRecommendations -and @($data.FixRecommendations).Count -gt 0) {
+            foreach ($fix in $data.FixRecommendations) {
+                $actionItems += "<span style='color:#f87171;'>Wrapper review required: $($fix.Application) / $($fix.Property) Target='$($fix.NewValue)' Required='$($fix.Required)'</span>"
+            }
+        }
+        if ($data.SingleServerMode) {
+            if (-not $data.ValidationActions -or $data.ValidationActions.Count -eq 0) {
+                $actionItems += "<span style='color:#38bdf8;'>&#8505; Comparison not applicable in single-server mode</span>"
+            }
         } elseif ($totalDiffs -gt 0 -and $data.RequiredMissingOnNew.Count -gt 0) {
-            $actionItems += "Resolve missing baseline components on New Server: $($data.RequiredMissingOnNew -join ', ')"
-        } else {
-            $actionItems += "<span style='color:#34d399;'>&check; No Server Differences Detected</span>"
+            $actionItems += "Resolve missing baseline components on Target Server: $($data.RequiredMissingOnNew -join ', ')"
+        } elseif ((-not $data.ValidationActions -or $data.ValidationActions.Count -eq 0) -and (-not $data.FixRecommendations -or @($data.FixRecommendations).Count -eq 0)) {
+            $actionItems += "<span style='color:#34d399;'>&check; No environment differences detected</span>"
         }
 
         # ActiveMQ Environment Badges in AMQ Grid
@@ -1966,18 +2302,12 @@ $btnExportHtml.Add_Click({
             $listeningSet = @($data.NewData.AmqListeningPorts)
             foreach ($u in $data.AmqUrls) {
                 $port = if ($u -match ':(\d+)/') { [int]$matches[1] } else { 0 }
-                $envLabel = switch ($port) {
-                    11080 { "PROD" }
-                    31080 { "QA" }
-                    51080 { "DEV" }
-                    default { "PORT $port" }
-                }
                 $isListening = ($listeningSet -contains $port)
+                $portLabel = if ($port -gt 0) { "PORT $port" } else { "UNKNOWN PORT" }
                 if ($isListening) {
-                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row listening'><span class='amq-env ae-qa'>ACTIVE: $envLabel ($port)</span><span class='amq-url-text'>$u</span><span class='amq-status-tag'><span class='live-dot'></span> LISTENING</span></a>"
+                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row listening'><span class='amq-env ae-qa'>ACTIVE PORT $port</span><span class='amq-url-text'>$u</span><span class='amq-status-tag'><span class='live-dot'></span> LISTENING</span></a>"
                 } else {
-                    $aeClass = if ($envLabel -eq "PROD") { "ae-prod" } else { "ae-dev" }
-                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row'><span class='amq-env $aeClass'>$envLabel ($port)</span><span class='amq-url-text'>$u</span></a>"
+                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row'><span class='amq-env ae-dev'>$portLabel</span><span class='amq-url-text'>$u</span></a>"
                 }
             }
         } else {
@@ -1996,16 +2326,12 @@ $btnExportHtml.Add_Click({
         # Critical Rows
         $critRows = ""
         foreach ($ci in $m.CriticalList) {
-            $st = if ($ci.Count -gt 0) { '<span class="badge b-warn">WARN</span>' } else { '<span class="badge b-pass">PASS</span>' }
-            $sev = switch -wildcard ($ci.Pattern) {
-                "*OutOfMemory*" { "CRITICAL" }
-                "*ORA-*"        { "CRITICAL" }
-                "*FileNotFound*" { "MEDIUM" }
-                default         { "HIGH" }
-            }
-            $fileLabel = if ($ci.Count -gt 0 -and $ci.LogFile) { "<span class='cell-mono' style='margin-left:8px;'>$($ci.LogFile)</span>" } else { "" }
-            $samp = if ($ci.Count -gt 0 -and $ci.Sample) { "<br><span style='color:#fca5a5;font-size:11px;font-family:Consolas,monospace;'>Sample: $([System.Net.WebUtility]::HtmlEncode($ci.Sample))</span>" } else { "" }
-            $critRows += "<tr><td class='cell-mono'><strong>$($ci.Pattern)</strong></td><td>$($ci.Count)</td><td>$sev</td><td>$st $fileLabel $samp</td></tr>"
+            $recent = if ($null -ne $ci.RecentCount) { [int]$ci.RecentCount } else { 0 }
+            $older  = if ($null -ne $ci.HistoricalCount) { [int]$ci.HistoricalCount } else { 0 }
+            $st = if ($recent -gt 0 -or $older -gt 0) { '<span class="badge b-run">INFO</span>' } else { '<span class="badge b-pass">PASS</span>' }
+            $fileLabel = if (($recent + $older) -gt 0 -and $ci.LogFile) { "<span class='cell-mono'>$($ci.LogFile)</span>" } else { '' }
+            $sample = if (($recent + $older) -gt 0 -and $ci.Sample) { "<br><span style='color:#fca5a5;font-size:11px;font-family:Consolas,monospace;'>Sample: $([System.Net.WebUtility]::HtmlEncode($ci.Sample))</span>" } else { '' }
+            $critRows += "<tr><td class='cell-mono'><strong>$($ci.Pattern)</strong></td><td>$recent</td><td>$older</td><td>$st $fileLabel $sample</td></tr>"
         }
 
         # Actionable Log Rows with visual breakdown bar
@@ -2028,7 +2354,8 @@ $btnExportHtml.Add_Click({
                 if ([string]::IsNullOrEmpty($errBar)) {
                     $errBar = "<span style='color:#6b7280;font-size:11px;'>Clean</span>"
                 }
-                $logRows += "<tr><td style='font-weight:700;'>$($lr.AppFolder)</td><td class='cell-mono'>$($lr.LogName)</td><td>$($lr.Errors)</td><td>$($lr.Fatals)</td><td>$($lr.Exceptions)</td><td><div class='err-bar'>$errBar</div></td><td><span class='badge b-warn'>WARN</span></td></tr>"
+                $logStatusHtml = if ($lr.Fatals -gt 0) { "<span class='badge b-warn'>WARN</span>" } else { "<span class='badge b-run'>INFO</span>" }
+                $logRows += "<tr><td style='font-weight:700;'>$($lr.AppFolder)</td><td class='cell-mono'>$($lr.LogName)</td><td>$($lr.Errors)</td><td>$($lr.Fatals)</td><td>$($lr.Exceptions)</td><td><div class='err-bar'>$errBar</div></td><td>$logStatusHtml</td></tr>"
             }
         } else {
             $logRows = "<tr><td colspan='7' style='text-align:center;color:#34d399;padding:16px;'>All scanned application logs are clean (0 Errors, 0 Fatals, 0 Exceptions)</td></tr>"
@@ -2043,7 +2370,11 @@ $btnExportHtml.Add_Click({
         # Heatmap status
         $mrtHeatClass  = if ($data.MappingOk) { "heat-pass" } else { "heat-fail" }
         $mrtHeatIcon   = if ($data.MappingOk) { "&#10003;" } else { "&#10007;" }
-        $mrtHeatText   = "$($data.MatchedPairs.Count) / $($data.OldData.Applications.Count) Matched"
+        $mrtHeatText   = if ($data.SingleServerMode) {
+            "$($data.NewData.Applications.Count) Detected"
+        } else {
+            "$($data.MatchedPairs.Count) / $($data.OldData.Applications.Count) Matched"
+        }
         $svcHeatClass  = if ($data.SvcOk) { "heat-pass" } else { "heat-fail" }
         $svcHeatIcon   = if ($data.SvcOk) { "&#10003;" } else { "&#10007;" }
         $svcHeatText   = "$($data.NewData.Applications.Count) / $($data.NewData.Applications.Count) Running"
@@ -2053,10 +2384,14 @@ $btnExportHtml.Add_Click({
         $envHeatIcon   = if ($data.EnvOk) { "&#10003;" } else { "!" }
         $wrapHeatClass = if ($data.WrapperOk) { "heat-pass" } else { "heat-fail" }
         $wrapHeatIcon  = if ($data.WrapperOk) { "&#10003;" } else { "&#10007;" }
-        $wrapHeatText  = "$($data.WrapperPassCount) / $($data.MatchedPairs.Count) PASS"
+        $wrapHeatText  = if ($data.SingleServerMode) {
+            "$($data.WrapperPassCount) / $($data.MatchedPairs.Count) Captured"
+        } else {
+            "$($data.WrapperPassCount) / $($data.MatchedPairs.Count) PASS"
+        }
         $critHeatClass = if ($data.TotalCritical -eq 0) { "heat-pass" } else { "heat-warn" }
         $critHeatIcon  = if ($data.TotalCritical -eq 0) { "&#10003;" } else { "!" }
-        $critHeatText  = if ($data.TotalCritical -eq 0) { "0 Signatures" } else { "$($data.TotalCritical) Found" }
+        $critHeatText  = if ($data.TotalCritical -eq 0) { "0 Findings" } else { "$($data.TotalCritical) Found" }
 
         $safeFullText = [System.Net.WebUtility]::HtmlEncode($data.FullReportText)
         $safeFullText = $safeFullText -replace '\[PASS\]', '<span class="p-pass">PASS</span>'
@@ -2068,7 +2403,7 @@ $btnExportHtml.Add_Click({
         # Generate Action Checklist HTML
         $actionItemsHtml = ""
         foreach ($ai in $actionItems) {
-            $actionItemsHtml += "<div class='check-item'><span class='check-icon'>&#10003;</span><span>$ai</span></div>"
+            $actionItemsHtml += "<div class='check-item'><span class='check-icon' style='color:#94a3b8;'>&#8226;</span><span>$ai</span></div>"
         }
 
         # Generate Interactive Wrapper Config Cards HTML
@@ -2086,28 +2421,25 @@ $btnExportHtml.Add_Click({
             if ($isSvc -and $pu.MuleDeployApplications -ne "connect-config-service") {
                 $cardIssues += "MuleDeployApplications Missing or Misconfigured"
             }
-            if ($pair.OldApp) {
-                $oldPu = Parse-WrapperConf -Content $pair.OldApp.WrapperLines
-                if ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -in @('Missing', 'Not Configured')) {
-                    $cardIssues += "CPS Host Present on Old Server but Missing on New Server"
-                } elseif ($pu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -ne "9811") {
-                    $cardIssues += "CPS Host Policy Violation: Expected 9811, Found $($pu.CpsHost)"
-                } elseif ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -ne $oldPu.CpsHost) {
-                    $cardIssues += "CPS Host Mismatch: Old ($($oldPu.CpsHost)) vs New ($($pu.CpsHost))"
-                }
-                if ($oldPu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -in @('Missing', 'Not Configured')) {
-                    $cardIssues += "CPS useLocalFiles Present on Old Server but Missing on New Server"
-                } elseif ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine "false") {
-                    $cardIssues += "CPS useLocalFiles Policy Violation: Expected false, Found $($pu.CpsUseLocalFiles)"
-                } elseif ($oldPu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine $oldPu.CpsUseLocalFiles) {
-                    $cardIssues += "CPS useLocalFiles Mismatch: Old ($($oldPu.CpsUseLocalFiles)) vs New ($($pu.CpsUseLocalFiles))"
-                }
-            } else {
-                if ($pu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -ne "9811") {
-                    $cardIssues += "CPS Host Policy Violation: Expected 9811, Found $($pu.CpsHost)"
-                }
-                if ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine "false") {
-                    $cardIssues += "CPS useLocalFiles Policy Violation: Expected false, Found $($pu.CpsUseLocalFiles)"
+            if (-not $data.SingleServerMode) {
+                if ($pair.OldApp) {
+                    $oldPu = Parse-WrapperConf -Content $pair.OldApp.WrapperLines
+                    if ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -in @('Missing', 'Not Configured')) {
+                        $cardIssues += "CPS Host Present on Reference Server but Missing on Target Server"
+                    } elseif ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -ne $oldPu.CpsHost) {
+                        $cardIssues += "CPS Host Mismatch: Reference ($($oldPu.CpsHost)) vs Target ($($pu.CpsHost))"
+                    }
+                    if ($oldPu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -in @('Missing', 'Not Configured')) {
+                        $cardIssues += "CPS useLocalFiles Present on Reference Server but Missing on Target Server"
+                    } elseif ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine "false") {
+                        $cardIssues += "CPS useLocalFiles Policy Violation: Expected false, Found $($pu.CpsUseLocalFiles)"
+                    } elseif ($oldPu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine $oldPu.CpsUseLocalFiles) {
+                        $cardIssues += "CPS useLocalFiles Mismatch: Reference ($($oldPu.CpsUseLocalFiles)) vs Target ($($pu.CpsUseLocalFiles))"
+                    }
+                } else {
+                    if ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine "false") {
+                        $cardIssues += "CPS useLocalFiles Policy Violation: Expected false, Found $($pu.CpsUseLocalFiles)"
+                    }
                 }
             }
             $issueAlertHtml = ""
@@ -2131,13 +2463,25 @@ $btnExportHtml.Add_Click({
                 $deploySt = if ($pu.MuleDeployApplications -eq "connect-config-service") { "<span style='color:#34d399;'>connect-config-service [PASS]</span>" } else { "<span style='color:#f87171;'>$($pu.MuleDeployApplications) [FAIL]</span>" }
                 $wrapCardsHtml += "  <div class='wrap-prop-row' style='background:rgba(16,185,129,0.15);'><span class='wrap-prop-name' style='color:#34d399;font-weight:800;'>MuleDeployApplications</span><span class='wrap-prop-val'>$deploySt</span></div>"
             }
-            $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Oracle JDBC Compliant</span><span class='wrap-prop-val' style='color:#34d399;'>$($pu.OracleJdbcCompliance) [PASS]</span></div>"
-            $tmpStatus = if ($pu.JavaTmpDir -notin @('Missing','Not Configured')) { "<span style='color:#34d399;'>Configured [PASS]</span>" } else { "Not Set (Matched)" }
-            $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JavaTmpDir</span><span class='wrap-prop-val'>$tmpStatus</span></div>"
-            $cpsHostStatus = if ($pu.CpsHost -eq '9811') { "<span style='color:#34d399;'>$($pu.CpsHost) [PASS]</span>" } elseif ($pu.CpsHost -notin @('Missing','Not Configured')) { "<span style='color:#f87171;'>$($pu.CpsHost) [FAIL]</span>" } else { "Not Configured" }
-            $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS Host</span><span class='wrap-prop-val'>$cpsHostStatus</span></div>"
-            $cpsFilesStatus = if ($pu.CpsUseLocalFiles -ieq 'false') { "<span style='color:#34d399;'>$($pu.CpsUseLocalFiles) [PASS]</span>" } elseif ($pu.CpsUseLocalFiles -notin @('Missing','Not Configured')) { "<span style='color:#f87171;'>$($pu.CpsUseLocalFiles) [FAIL]</span>" } else { "Not Configured" }
-            $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS useLocalFiles</span><span class='wrap-prop-val'>$cpsFilesStatus</span></div>"
+            if ($data.SingleServerMode) {
+                $jmxCardVal = if ($pubApp.JmxListening) { "<span style='color:#34d399;'>Listening [PASS]</span>" } else { "<span style='color:#fbbf24;'>Not Listening [WARNING]</span>" }
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JMX Listener</span><span class='wrap-prop-val'>$jmxCardVal</span></div>"
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Oracle JDBC Compliant</span><span class='wrap-prop-val'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.OracleJdbcCompliance))</span></div>"
+                $tmpStatus = if ($pu.JavaTmpDir -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.JavaTmpDir)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.JavaTmpDir) } else { "<span style='color:#38bdf8;'>Not Set [INFO]</span>" }
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JavaTmpDir</span><span class='wrap-prop-val'>$tmpStatus</span></div>"
+                $cpsHostStatus = if ($pu.CpsHost -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsHost)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.CpsHost) } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS Host</span><span class='wrap-prop-val'>$cpsHostStatus</span></div>"
+                $cpsFilesStatus = if ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsUseLocalFiles)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.CpsUseLocalFiles) } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS useLocalFiles</span><span class='wrap-prop-val'>$cpsFilesStatus</span></div>"
+            } else {
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Oracle JDBC Compliant</span><span class='wrap-prop-val' style='color:#34d399;'>$($pu.OracleJdbcCompliance) [PASS]</span></div>"
+                $tmpStatus = if ($pu.JavaTmpDir -notin @('Missing','Not Configured')) { "<span style='color:#34d399;'>Configured [PASS]</span>" } else { "Not Set (Matched)" }
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JavaTmpDir</span><span class='wrap-prop-val'>$tmpStatus</span></div>"
+                $cpsHostStatus = if ($pu.CpsHost -notin @('Missing','Not Configured')) { "<span style='color:#34d399;'>$($pu.CpsHost)</span>" } else { "Not Configured" }
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS Host</span><span class='wrap-prop-val'>$cpsHostStatus</span></div>"
+                $cpsFilesStatus = if ($pu.CpsUseLocalFiles -ieq 'false') { "<span style='color:#34d399;'>$($pu.CpsUseLocalFiles) [PASS]</span>" } elseif ($pu.CpsUseLocalFiles -notin @('Missing','Not Configured')) { "<span style='color:#f87171;'>$($pu.CpsUseLocalFiles) [FAIL]</span>" } else { "Not Configured" }
+                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS useLocalFiles</span><span class='wrap-prop-val'>$cpsFilesStatus</span></div>"
+            }
             $wrapCardsHtml += "</div>"
         }
         $wrapCardsHtml += "</div>"
@@ -2159,7 +2503,9 @@ $btnExportHtml.Add_Click({
 
         # Dynamic Differences Tab HTML
         $diffsHtml = ""
-        if ($totalDiffs -eq 0) {
+        if ($data.SingleServerMode) {
+            $diffsHtml = "<div class='clean-row'>Comparison not performed because only one server was supplied.</div>"
+        } elseif ($totalDiffs -eq 0) {
             $diffsHtml = "<div class='clean-row'>&#10003; No Differences Detected &bull; Only On Old Server: None &nbsp;|&nbsp; Only On New Server: None &nbsp;|&nbsp; Missing On New Server: None</div>"
         } else {
             $onlyOldStr = if ($data.OnlyOnOld.Count -gt 0) { ($data.OnlyOnOld -join ", ") } else { "None" }
@@ -2220,7 +2566,10 @@ $btnExportHtml.Add_Click({
             $actRowsHtml = "<tr><td colspan='3' style='text-align:center;color:#34d399;padding:14px;'>No validation actions required.</td></tr>"
         }
 
-        $remediationHtml = @"
+        if ($data.SingleServerMode) {
+            $remediationHtml = "<div class='clean-row'>No reference-to-target remediation is applicable in single-server mode.</div>"
+        } else {
+            $remediationHtml = @"
         <div style='margin-bottom:20px;'>
           <div style='font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:8px;'>Validation Actions Required ($($actList.Count))</div>
           <table>
@@ -2236,6 +2585,7 @@ $btnExportHtml.Add_Click({
           </table>
         </div>
 "@
+        }
 
         $manualResolutionBannerHtml = ""
         if ($data.MatchedPairs.Count -gt 0 -and $data.MatchedPairs[0].IsManual) {
@@ -2261,6 +2611,24 @@ $btnExportHtml.Add_Click({
       </div>
 "@
         }
+
+        $serverAccessText = if ($data.SingleServerMode) { "Server Reachable" } else { "Both Reachable" }
+        $accountScopeLabel = if ($data.SingleServerMode) { "Service Account Assignment" } else { "Service Account Comparison" }
+        $scopeIdHtml = if ($data.SingleServerMode) {
+            "<div class='id-cell'><div class='id-label'>Server</div><div class='id-value mono'>$($data.NewServer)</div></div><div class='id-cell'><div class='id-label'>Scope</div><div class='id-value green'>Single-Server Inventory &amp; Health</div></div>"
+        } else {
+            "<div class='id-cell'><div class='id-label'>Reference Server</div><div class='id-value mono'>$($data.OldServer)</div></div><div class='id-cell'><div class='id-label'>Target Server</div><div class='id-value mono'>$($data.NewServer)</div></div>"
+        }
+
+        $appHeroText = if ($data.SingleServerMode) { "$($data.NewData.Applications.Count)" } else { "$($data.MatchedPairs.Count)/$($data.OldData.Applications.Count)" }
+        $appHeroLabel = if ($data.SingleServerMode) { 'DETECTED' } else { 'MATCHED' }
+        $wrapperHeroLabel = if ($data.SingleServerMode) { 'WRAPPERS CAPTURED' } else { 'WRAPPER MATCH' }
+        $wrapperTabText = if ($data.SingleServerMode) {
+            "$($data.WrapperPassCount)/$($data.MatchedPairs.Count) CAPTURED"
+        } else {
+            "$($data.WrapperPassCount)/$($data.MatchedPairs.Count) PASS"
+        }
+        $diffHeroText = if ($data.SingleServerMode) { "N/A" } else { [string]$totalDiffs }
 
         $htmlContent = @"
 <!DOCTYPE html>
@@ -2738,6 +3106,7 @@ $btnExportHtml.Add_Click({
     padding: 0 5px;
   }
   .bc-warn { background: var(--badge-warn-bg); color: var(--badge-warn-txt); border: 1px solid var(--badge-warn-bdr); }
+  .bc-info { background: #0c4a6e; color: #38bdf8; border: 1px solid #0284c7; }
   .bc-pass { background: var(--badge-pass-bg); color: var(--badge-pass-txt); border: 1px solid var(--badge-pass-bdr); }
 
   /* Clean Banner */
@@ -2887,7 +3256,7 @@ $btnExportHtml.Add_Click({
       <div class="hero-top">
         <div class="hero-brand">
           <span>JDA Connect &bull; Environment Validation Tool</span>
-          <span style="background:rgba(255,255,255,0.2);padding:1px 6px;border-radius:3px;font-size:10px;">v8.1</span>
+          <span style="background:rgba(255,255,255,0.2);padding:1px 6px;border-radius:3px;font-size:10px;">v$ToolVersion</span>
         </div>
         <div class="hero-meta">
           <span><strong>Generated:</strong> $($data.Timestamp)</span>
@@ -2902,19 +3271,19 @@ $btnExportHtml.Add_Click({
         </div>
         <div class="hero-stats">
           <div class="hero-stat">
-            <div class="hero-stat-value">$($data.MatchedPairs.Count)/$($data.OldData.Applications.Count)</div>
-            <div class="hero-stat-label">APPLICATIONS</div>
+            <div class="hero-stat-value">$appHeroText</div>
+            <div class="hero-stat-label">$appHeroLabel</div>
           </div>
           <div class="hero-stat">
             <div class="hero-stat-value">$($data.WrapperPassCount)/$($data.MatchedPairs.Count)</div>
-            <div class="hero-stat-label">WRAPPER</div>
+            <div class="hero-stat-label">$wrapperHeroLabel</div>
           </div>
           <div class="hero-stat">
             <div class="hero-stat-value">$appWarningCount Apps</div>
             <div class="hero-stat-label">LOG ACTIVITY</div>
           </div>
           <div class="hero-stat">
-            <div class="hero-stat-value">$totalDiffs</div>
+            <div class="hero-stat-value">$diffHeroText</div>
             <div class="hero-stat-label">DIFFS</div>
           </div>
           <div class="hero-stat">
@@ -2934,17 +3303,10 @@ $btnExportHtml.Add_Click({
         <div class="id-label">Customer</div>
         <div class="id-value">$custDisplay</div>
       </div>
-      <div class="id-cell">
-        <div class="id-label">Old Server</div>
-        <div class="id-value mono">$($data.OldServer)</div>
-      </div>
-      <div class="id-cell">
-        <div class="id-label">New Server</div>
-        <div class="id-value mono">$($data.NewServer)</div>
-      </div>
+      $scopeIdHtml
       <div class="id-cell">
         <div class="id-label">Server Access</div>
-        <div class="id-value green">&#10003; Both Reachable</div>
+        <div class="id-value green">&#10003; $serverAccessText</div>
       </div>
     </div>
 
@@ -2957,7 +3319,7 @@ $btnExportHtml.Add_Click({
       </div>
       <div class="heat-cell $svcHeatClass">
         <div class="heat-icon">$svcHeatIcon</div>
-        <div class="heat-name">New Server Services</div>
+        <div class="heat-name">Services</div>
         <div class="heat-detail">$svcHeatText</div>
       </div>
       <div class="heat-cell $dirHeatClass">
@@ -2977,12 +3339,12 @@ $btnExportHtml.Add_Click({
       </div>
       <div class="heat-cell $critHeatClass">
         <div class="heat-icon">$critHeatIcon</div>
-        <div class="heat-name">Escalation Signatures</div>
+        <div class="heat-name">Operational Findings</div>
         <div class="heat-detail">$critHeatText</div>
       </div>
     </div>
 
-    <!-- -- 3-Column Section: Scope | Pre-Cutover Checklist | AMQ -- -->
+    <!-- -- 3-Column Section: Scope | Validation Review | AMQ -- -->
     <div class="cols-3">
       <div class="section">
         <div class="section-head">Validation Scope</div>
@@ -2994,15 +3356,15 @@ $btnExportHtml.Add_Click({
             <span class="scope-tag"><span class="dot">&#9679;</span> Temp Folders</span>
             <span class="scope-tag"><span class="dot">&#9679;</span> ActiveMQ Discovery</span>
             <span class="scope-tag"><span class="dot">&#9679;</span> Environment &amp; Java</span>
-            <span class="scope-tag"><span class="dot">&#9679;</span> Service Account Comparison</span>
-            <span class="scope-tag"><span class="dot">&#9679;</span> Escalation Signatures</span>
+            <span class="scope-tag"><span class="dot">&#9679;</span> $accountScopeLabel</span>
+            <span class="scope-tag"><span class="dot">&#9679;</span> Operational Findings</span>
             <span class="scope-tag"><span class="dot">&#9679;</span> GGSVC MuleDeploy</span>
           </div>
         </div>
       </div>
 
       <div class="section">
-        <div class="section-head">Pre-Cutover Checklist</div>
+        <div class="section-head">Validation Review</div>
         <div class="section-body">
           <div class="checklist-grid">
             $actionItemsHtml
@@ -3025,16 +3387,16 @@ $btnExportHtml.Add_Click({
       $manualResolutionBannerHtml
       <div class="tabs-nav">
         <button class="tab-btn active" type="button" onclick="showTab('signatures', this)">
-          Escalation Signatures <span class="b-count bc-pass">$($m.CriticalList.Count)</span>
+          Operational Findings <span class="b-count $(if ($data.TotalCritical -gt 0) { 'bc-warn' } else { 'bc-pass' })">$($data.TotalCritical)</span>
         </button>
         <button class="tab-btn" type="button" onclick="showTab('logs', this)">
-          Logs <span class="b-count bc-warn">$appWarningCount Apps</span>
+          Logs <span class="b-count $(if (@($data.ActionableLogs | Where-Object { $_.Fatals -gt 0 }).Count -gt 0) { 'bc-warn' } else { 'bc-info' })">$appWarningCount Apps</span>
         </button>
         <button class="tab-btn" type="button" onclick="showTab('services', this)">
           Services <span class="b-count bc-pass">$($data.NewData.Applications.Count)</span>
         </button>
         <button class="tab-btn" type="button" onclick="showTab('wrapper', this)">
-          Wrapper Config <span class="b-count bc-pass">$($data.WrapperPassCount)/$($data.MatchedPairs.Count) PASS</span>
+          Wrapper Config <span class="b-count bc-pass">$wrapperTabText</span>
         </button>
         <button class="tab-btn" type="button" onclick="showTab('diffs', this)">
           Differences <span class="b-count bc-pass">$totalDiffs</span>
@@ -3050,10 +3412,10 @@ $btnExportHtml.Add_Click({
       <!-- Tab: Signatures -->
       <div id="tab-signatures" class="tab-pane active">
         $(if ($data.TotalCritical -eq 0) {
-            "<div class='clean-row'>&#10003; All $($m.CriticalList.Count) Escalation Signatures Clean: 0 occurrences detected across all scanned logs.</div>"
+            "<div class='clean-row'>&#10003; All $($m.CriticalList.Count) operational patterns checked: 0 occurrences detected.</div>"
         } else { "" })
         <table style="margin-top:14px;">
-          <thead><tr><th>Pattern</th><th>Occurrences</th><th>Severity</th><th>Status</th></tr></thead>
+          <thead><tr><th>Pattern</th><th>Active Log</th><th>Older Log</th><th>Status</th></tr></thead>
           <tbody>
             $critRows
           </tbody>
@@ -3064,7 +3426,7 @@ $btnExportHtml.Add_Click({
       <div id="tab-logs" class="tab-pane">
         <div style="background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.3);border-radius:6px;padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;gap:10px;font-size:12px;color:#cbd5e1;">
           <span style="color:#60a5fa;font-size:16px;">&#8505;</span>
-          <span><strong>Escalation Signatures: $($data.TotalCritical)</strong> &bull; Log Activity Present &bull; No Critical Patterns Detected</span>
+          <span>$(if ($data.TotalCritical -gt 0) { "<strong>Operational Findings: $($data.TotalCritical)</strong> in active log files" } else { "<strong>No recent operational findings detected</strong>" })</span>
         </div>
         $logAppListHtml
         <table>
@@ -3111,7 +3473,7 @@ $btnExportHtml.Add_Click({
           <div class="ps-terminal-header">
             <div class="ps-tab">
               <span class="ps-tab-prompt">PS</span>
-              <span>$($data.NewServer) &gt; env-validation-v81.log</span>
+              <span>$($data.NewServer) &gt; env-validation-v$($ToolVersion.Replace('.','_')).log</span>
             </div>
             <div class="ps-actions">
               <button class="ps-btn" type="button" onclick="window.print()">Print / PDF</button>
@@ -3126,7 +3488,7 @@ $btnExportHtml.Add_Click({
     </div>
 
     <div class="footer">
-      Environment Validation Tool v8.1 &bull; JDA Connect Validation Framework &bull; Strictly Read-Only
+      Environment Validation Tool v$ToolVersion &bull; JDA Connect Validation Framework &bull; Strictly Read-Only
     </div>
 
   </div><!-- .container -->
