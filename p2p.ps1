@@ -45,81 +45,130 @@ function Get-NormalizedAppKey {
 
 function Parse-WrapperConf {
     param([string[]]$Content)
-    
+
     $result = @{
-        InitMemory            = "Missing"
-        MaxMemory             = "Missing"
-        MetaspaceSize         = "Missing"
-        MaxMetaspaceSize      = "Missing"
-        JmxRemote             = "Missing"
-        JmxPort               = "Missing"
-        JmxAuth               = "Missing"
-        JmxSsl                = "Missing"
-        RmiPort               = "Missing"
-        OracleJdbcCompliance  = "Not Configured"
-        AnypointGatekeeper    = "Not Configured"
-        AnypointBaseUri       = "Not Configured"
-        JavaTmpDir            = "Not Configured"
-        CpsHost               = "Not Configured"
-        CpsHostRaw            = ""
-        CpsUseLocalFiles      = "Not Configured"
-        CpsUseLocalFilesRaw   = ""
-        MuleDeployApplications = "Missing"
+        InitMemory               = "Missing"
+        MaxMemory                = "Missing"
+        MetaspaceSize            = "Missing"
+        MaxMetaspaceSize         = "Missing"
+        WrapperLogFile           = "Not Configured"
+        HonourReservedProperties = "Not Configured"
+        JmxRemote                = "Missing"
+        JmxPort                  = "Missing"
+        JmxAuth                  = "Missing"
+        JmxSsl                   = "Missing"
+        RmiPort                  = "Missing"
+        OracleJdbcCompliance     = "Not Configured"
+        JavaTmpDir               = "Not Configured"
+        CpsProtocol              = "Not Configured"
+        CpsHost                  = "Not Configured"
+        CpsHostRaw               = ""
+        CpsPort                  = "Not Configured"
+        CpsLabel                 = "Not Configured"
+        CpsUseLocalFiles         = "Not Configured"
+        CpsUseLocalFilesRaw      = ""
+        GcLogPath                = "Not Configured"
+        MuleDeployApplications   = "Missing"
     }
-    
+
     if (-not $Content) { return $result }
 
-    foreach ($line in $Content) {
-        if ($null -eq $line) { continue }
-        $line = $line.Trim()
-        if ($line.StartsWith("#") -or [string]::IsNullOrWhiteSpace($line)) { continue }
+    foreach ($rawLine in $Content) {
+        if ($null -eq $rawLine) { continue }
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) { continue }
 
-        if ($line -match "^wrapper\.java\.initmemory\s*=\s*(.+)$") { $result.InitMemory = $matches[1].Trim() }
-        if ($line -match "^wrapper\.java\.maxmemory\s*=\s*(.+)$")  { $result.MaxMemory = $matches[1].Trim() }
-        if ($line -match "-XX:MetaspaceSize\s*=\s*(.+)$")          { $result.MetaspaceSize = $matches[1].Trim() }
-        if ($line -match "-XX:MaxMetaspaceSize\s*=\s*(.+)$")       { $result.MaxMetaspaceSize = $matches[1].Trim() }
-        
-        if ($line -match "-Dcom\.sun\.management\.jmxremote$")                          { $result.JmxRemote = "Enabled" }
-        if ($line -match "-Dcom\.sun\.management\.jmxremote\s*=\s*(.+)$")               { $result.JmxRemote = $matches[1].Trim() }
-        if ($line -match "-Dcom\.sun\.management\.jmxremote\.port\s*=\s*(.+)$")         { $result.JmxPort = $matches[1].Trim() }
-        if ($line -match "-Dcom\.sun\.management\.jmxremote\.authenticate\s*=\s*(.+)$") { $result.JmxAuth = $matches[1].Trim() }
-        if ($line -match "-Dcom\.sun\.management\.jmxremote\.ssl\s*=\s*(.+)$")          { $result.JmxSsl = $matches[1].Trim() }
-        if ($line -match "-Dcom\.sun\.management\.jmxremote\.rmi\.port\s*=\s*(.+)$")    { $result.RmiPort = $matches[1].Trim() }
+        if ($line -match '^wrapper\.java\.initmemory\s*=\s*(.+)$') { $result.InitMemory = $matches[1].Trim() }
+        if ($line -match '^wrapper\.java\.maxmemory\s*=\s*(.+)$')  { $result.MaxMemory = $matches[1].Trim() }
+        # Match MaxMetaspaceSize before MetaspaceSize to avoid accidental partial matching.
+        if ($line -match '-XX:MaxMetaspaceSize\s*=\s*(.+)$') {
+            $result.MaxMetaspaceSize = $matches[1].Trim()
+        } elseif ($line -match '-XX:MetaspaceSize\s*=\s*(.+)$') {
+            $result.MetaspaceSize = $matches[1].Trim()
+        }
+
+        if ($line -match '^wrapper\.logfile\s*=\s*(.+)$') {
+            $result.WrapperLogFile = $matches[1].Trim()
+        }
+        if ($line -match '^mule\.honour\.reserved\.properties\s*=\s*(.+)$') {
+            $result.HonourReservedProperties = $matches[1].Trim()
+        }
+
+        if ($line -match '-Dcom\.sun\.management\.jmxremote$')                          { $result.JmxRemote = "Enabled" }
+        if ($line -match '-Dcom\.sun\.management\.jmxremote\s*=\s*(.+)$')               { $result.JmxRemote = $matches[1].Trim() }
+        if ($line -match '-Dcom\.sun\.management\.jmxremote\.port\s*=\s*(.+)$')         { $result.JmxPort = $matches[1].Trim() }
+        if ($line -match '-Dcom\.sun\.management\.jmxremote\.authenticate\s*=\s*(.+)$') { $result.JmxAuth = $matches[1].Trim() }
+        if ($line -match '-Dcom\.sun\.management\.jmxremote\.ssl\s*=\s*(.+)$')          { $result.JmxSsl = $matches[1].Trim() }
+        if ($line -match '-Dcom\.sun\.management\.jmxremote\.rmi\.port\s*=\s*(.+)$')    { $result.RmiPort = $matches[1].Trim() }
 
         if ($line -match '-Doracle\.jdbc\.J2EE13Compliant=(.+)$') { $result.OracleJdbcCompliance = $matches[1].Trim() }
-        if ($line -match '-Danypoint\.platform\.gatekeeper=(.+)$') { $result.AnypointGatekeeper = $matches[1].Trim() }
-        
-        # Clean AnypointBaseUri HTML tags and trailing slashes
-        if ($line -match '-Danypoint\.platform\.base_uri=(.+)$') {
-            $uri = $matches[1].Trim()
-            $uri = ($uri -replace '<[^>]+>', '').Trim().TrimEnd('/')
-            $result.AnypointBaseUri = $uri
-        }
 
         if ($line -match '-Djava\.io\.tmpdir=(.+)$') { $result.JavaTmpDir = $matches[1].Trim() }
         if ($line -match '-Dmule\.deploy\.applications=(.+)$') {
             $result.MuleDeployApplications = $matches[1].Trim().Trim('"').Trim("'")
         }
+
+        if ($line -match '-Dcps\.protocol=(.+)$') {
+            $result.CpsProtocol = $matches[1].Trim().Trim('"').Trim("'")
+        }
         if ($line -match '-Dcps\.host=(.+)$' -or $line -match '-Dcps\.host=(.+)') {
             $result.CpsHost = $matches[1].Trim().Trim('"').Trim("'")
             $result.CpsHostRaw = $line
+        }
+        if ($line -match '-Dcps\.port=(.+)$') {
+            $result.CpsPort = $matches[1].Trim().Trim('"').Trim("'")
+        }
+        if ($line -match '-Dcps\.label=(.+)$') {
+            $result.CpsLabel = $matches[1].Trim().Trim('"').Trim("'")
         }
         if ($line -match '-Dcps\.useLocalFiles=(.+)$' -or $line -match '-Dcps\.useLocalFiles=(.+)') {
             $result.CpsUseLocalFiles = $matches[1].Trim().Trim('"').Trim("'")
             $result.CpsUseLocalFilesRaw = $line
         }
+
+        # Representative GC visibility/health-monitoring check.
+        if ($line -match '-Xloggc:(.+)$') { $result.GcLogPath = $matches[1].Trim() }
     }
     return $result
 }
 
 $script:WrapperPropertyKeys = @(
-    "InitMemory", "MaxMemory", "MetaspaceSize", "MaxMetaspaceSize",
-    "JmxRemote", "JmxPort", "JmxAuth", "JmxSsl", "RmiPort",
-    "OracleJdbcCompliance", "AnypointGatekeeper", "AnypointBaseUri",
-    "CpsHost", "CpsUseLocalFiles"
+    # Memory: compare and allow automatic value update
+    "InitMemory",
+    "MaxMemory",
+    "MetaspaceSize",
+    "MaxMetaspaceSize",
+    # Wrapper-level properties: compare only
+    "WrapperLogFile",
+    "HonourReservedProperties",
+    # JMX/RMI: compare only
+    "JmxRemote",
+    "JmxPort",
+    "JmxAuth",
+    "JmxSsl",
+    "RmiPort",
+    # Oracle and CPS: compare only
+    "OracleJdbcCompliance",
+    "CpsProtocol",
+    "CpsHost",
+    "CpsPort",
+    "CpsLabel",
+    "CpsUseLocalFiles",
+    # One representative check for the full GC block
+    "GcLogPath"
+)
+
+# Strict automatic-write allowlist.
+# No other property may be written by this tool.
+$script:WritableWrapperProperties = @(
+    "InitMemory",
+    "MaxMemory",
+    "MetaspaceSize",
+    "MaxMetaspaceSize"
 )
 
 $script:FixRecommendations = @()
+$script:PendingMemoryUpdates = @()
 
 function Add-WrapperTable {
     param(
@@ -130,7 +179,9 @@ function Add-WrapperTable {
         [string]$AppName = "",
         [string]$WrapperPath = "",
         [bool]$NewJmxListening = $false,
-        [bool]$SingleServerMode = $false
+        [bool]$SingleServerMode = $false,
+        [string]$ReferenceServiceName = "",
+        [string]$TargetServiceName = ""
     )
     
     $appLabel = if (-not [string]::IsNullOrWhiteSpace($AppName)) { $AppName } else { $Title }
@@ -196,23 +247,7 @@ function Add-WrapperTable {
         $dispV1 = $v1
         $dispV2 = $v2
         $requiredHint = $null
-        if ($key -eq "AnypointBaseUri") {
-            $v1Norm = ($v1 -replace '<[^>]+>', '').Trim().TrimEnd('/') -replace ':443$', ''
-            $v2Norm = ($v2 -replace '<[^>]+>', '').Trim().TrimEnd('/') -replace ':443$', ''
-            if ($v1Norm -eq $v2Norm -and $v1Norm -notin @("Missing", "Not Configured")) {
-                $status = "[PASS]"
-                $dispV1 = "Configured"
-                $dispV2 = "Configured"
-            } elseif ($v1Norm -in @("Missing", "Not Configured") -and $v2Norm -in @("Missing", "Not Configured")) {
-                $status = "[PASS]"
-                $dispV1 = "Not Configured"
-                $dispV2 = "Not Configured"
-            } else {
-                $status = "[FAIL]"
-                $allPassed = $false
-                $requiredHint = if ($v1Norm -notin @("Missing", "Not Configured")) { "Set value to $v1Norm" } else { "Match Old Server Configuration" }
-            }
-        } elseif ($key -eq "CpsHost") {
+        if ($key -eq "CpsHost") {
             $oPresent = ($v1 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v1))
             $nPresent = ($v2 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v2))
             if (-not $oPresent -and -not $nPresent) {
@@ -252,20 +287,6 @@ function Add-WrapperTable {
             } else {
                 $status = "[PASS]"
             }
-        } elseif ($key -eq "AnypointGatekeeper") {
-            $oPresent = ($v1 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v1))
-            $nPresent = ($v2 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v2))
-            if (-not $oPresent -and -not $nPresent) {
-                $status = "[PASS]"
-            } elseif (-not $oPresent -and $nPresent) {
-                $status = "[INFO]"
-            } elseif ($oPresent -and $v1 -eq $v2) {
-                $status = "[PASS]"
-            } else {
-                $status = "[FAIL]"
-                $allPassed = $false
-                $requiredHint = if ($oPresent) { "Set value to $v1" } else { "Match Reference Server Configuration" }
-            }
         } else {
             if ($v1 -eq $v2) {
                 $status = "[PASS]"
@@ -299,6 +320,33 @@ function Add-WrapperTable {
             }
         }
 
+        # Only queue an automatic update when:
+        # 1. This is a two-server comparison.
+        # 2. The property is one of the four approved memory properties.
+        # 3. Reference and Target both contain the property.
+        # 4. Their values differ.
+        # Missing Target properties are intentionally not created.
+        if (
+            -not $SingleServerMode -and
+            $status -eq "[FAIL]" -and
+            $script:WritableWrapperProperties -contains $key
+        ) {
+            $referenceHasValue = ($v1 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace([string]$v1))
+            $targetHasValue    = ($v2 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace([string]$v2))
+            if ($referenceHasValue -and $targetHasValue) {
+                $script:PendingMemoryUpdates += [PSCustomObject]@{
+                    Application          = $appLabel
+                    ReferenceServiceName = $ReferenceServiceName
+                    TargetServiceName    = $TargetServiceName
+                    Property             = $key
+                    ReferenceValue       = [string]$v1
+                    CurrentTargetValue   = [string]$v2
+                    TargetWrapperPath    = $WrapperPath
+                    UpdateEligible       = $true
+                }
+            }
+        }
+
         if ($SingleServerMode) {
             # In single-server mode, the configured value is inventory.
             # It cannot be declared correct without a reference baseline.
@@ -310,52 +358,6 @@ function Add-WrapperTable {
             $Report.Add(("{0,-28} {1,-24} {2}" -f $key, $dispV2, $singleStatus))
         } else {
             $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f $key, $dispV1, $dispV2, $status))
-        }
-    }
-
-    if ($Title -match "GGSVC") {
-        $oldDeployValue = $OldParsed.MuleDeployApplications
-        $newDeployValue = $NewParsed.MuleDeployApplications
-        $oldDeployConfigured = ($oldDeployValue -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($oldDeployValue))
-        $newDeployConfigured = ($newDeployValue -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($newDeployValue))
-
-        if ($SingleServerMode) {
-            $svcStatus = if ($newDeployConfigured) { "[PASS]" } else { "[INFO]" }
-            $Report.Add(("{0,-28} {1,-24} {2}" -f "MuleDeployApplications", $(if ($newDeployConfigured) { $newDeployValue } else { "Not Configured" }), $svcStatus))
-        } else {
-            if ($oldDeployConfigured -and $newDeployConfigured -and $oldDeployValue -ieq $newDeployValue) {
-                $svcStatus = "[PASS]"
-            } elseif ($oldDeployConfigured -and -not $newDeployConfigured) {
-                $svcStatus = "[FAIL]"
-                $allPassed = $false
-            } elseif (-not $oldDeployConfigured -and $newDeployConfigured) {
-                $svcStatus = "[INFO]"
-            } elseif (-not $oldDeployConfigured -and -not $newDeployConfigured) {
-                $svcStatus = "[PASS]"
-            } else {
-                $svcStatus = "[FAIL]"
-                $allPassed = $false
-            }
-
-            $Report.Add(
-                ("{0,-22} {1,-14} {2,-14} {3}" -f
-                "MuleDeployApplications",
-                $(if ($oldDeployConfigured) { $oldDeployValue } else { "Not Configured" }),
-                $(if ($newDeployConfigured) { $newDeployValue } else { "Not Configured" }),
-                $svcStatus)
-            )
-
-            if ($svcStatus -eq "[FAIL]") {
-                $script:FixRecommendations += [PSCustomObject]@{
-                    Application = $appLabel
-                    Property    = "MuleDeployApplications"
-                    OldValue    = $oldDeployValue
-                    NewValue    = $newDeployValue
-                    WrapperPath = $WrapperPath
-                    SourceLine  = ""
-                    Required    = "-Dmule.deploy.applications=$oldDeployValue"
-                }
-            }
         }
     }
 
@@ -930,6 +932,173 @@ $CollectorScriptBlock = {
     }
 }
 
+$MemoryUpdateScriptBlock = {
+    param([object[]]$Updates)
+
+    $allowedProperties = @("InitMemory", "MaxMemory", "MetaspaceSize", "MaxMetaspaceSize")
+    $results = @()
+
+    $approvedUpdates = @(
+        $Updates |
+        Where-Object {
+            $_.UpdateEligible -eq $true -and
+            $_.Property -in $allowedProperties
+        }
+    )
+
+    $groups = @($approvedUpdates | Group-Object TargetWrapperPath)
+    foreach ($group in $groups) {
+        $wrapperPath = [string]$group.Name
+        if ([string]::IsNullOrWhiteSpace($wrapperPath) -or -not (Test-Path -LiteralPath $wrapperPath)) {
+            foreach ($update in $group.Group) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = $update.CurrentTargetValue
+                    After       = $update.CurrentTargetValue
+                    Required    = $update.ReferenceValue
+                    Status      = "FAILED"
+                    Message     = "Target wrapper.conf was not found"
+                    WrapperPath = $wrapperPath
+                    BackupPath  = ""
+                }
+            }
+            continue
+        }
+
+        $lines = @(Get-Content -LiteralPath $wrapperPath -ErrorAction Stop)
+        $pendingFileChanges = @()
+
+        foreach ($update in $group.Group) {
+            if ($update.Property -notin $allowedProperties) { continue }
+
+            $linePattern = switch ($update.Property) {
+                "InitMemory"       { '^\s*wrapper\.java\.initmemory\s*=' }
+                "MaxMemory"        { '^\s*wrapper\.java\.maxmemory\s*=' }
+                "MetaspaceSize"    { '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=' }
+                "MaxMetaspaceSize" { '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=' }
+            }
+
+            $matchedIndex = -1
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                $candidateLine = [string]$lines[$i]
+                $trimmedLine = $candidateLine.Trim()
+                if ([string]::IsNullOrWhiteSpace($trimmedLine) -or $trimmedLine.StartsWith("#")) { continue }
+                if ($candidateLine -match $linePattern) {
+                    $matchedIndex = $i
+                    break
+                }
+            }
+
+            # Do not create missing lines.
+            if ($matchedIndex -lt 0) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = "Missing"
+                    After       = "Missing"
+                    Required    = $update.ReferenceValue
+                    Status      = "SKIPPED"
+                    Message     = "Property not found on Target. No line was added."
+                    WrapperPath = $wrapperPath
+                    BackupPath  = ""
+                }
+                continue
+            }
+
+            $existingLine = [string]$lines[$matchedIndex]
+            $replacementValue = [string]$update.ReferenceValue
+            $newLine = $null
+
+            switch ($update.Property) {
+                "InitMemory" {
+                    if ($existingLine -match '^(\s*wrapper\.java\.initmemory\s*=\s*).*$') {
+                        $newLine = $matches[1] + $replacementValue
+                    }
+                }
+                "MaxMemory" {
+                    if ($existingLine -match '^(\s*wrapper\.java\.maxmemory\s*=\s*).*$') {
+                        $newLine = $matches[1] + $replacementValue
+                    }
+                }
+                "MetaspaceSize" {
+                    if ($existingLine -match '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=\s*).*$') {
+                        $newLine = $matches[1] + $replacementValue
+                    }
+                }
+                "MaxMetaspaceSize" {
+                    if ($existingLine -match '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=\s*).*$') {
+                        $newLine = $matches[1] + $replacementValue
+                    }
+                }
+            }
+
+            if ($null -eq $newLine) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = $update.CurrentTargetValue
+                    After       = $update.CurrentTargetValue
+                    Required    = $update.ReferenceValue
+                    Status      = "FAILED"
+                    Message     = "Existing wrapper line format did not match safely."
+                    WrapperPath = $wrapperPath
+                    BackupPath  = ""
+                }
+                continue
+            }
+
+            if ($newLine -eq $existingLine) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = $update.CurrentTargetValue
+                    After       = $replacementValue
+                    Required    = $update.ReferenceValue
+                    Status      = "NO CHANGE"
+                    Message     = "Target value already matched Reference."
+                    WrapperPath = $wrapperPath
+                    BackupPath  = ""
+                }
+                continue
+            }
+
+            $pendingFileChanges += [PSCustomObject]@{
+                Index  = $matchedIndex
+                NewVal = $newLine
+                Update = $update
+            }
+        }
+
+        if ($pendingFileChanges.Count -gt 0) {
+            $backupPath = "$wrapperPath.bak_mem_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+            Copy-Item -LiteralPath $wrapperPath -Destination $backupPath -Force -ErrorAction Stop
+
+            foreach ($chg in $pendingFileChanges) {
+                $lines[$chg.Index] = $chg.NewVal
+            }
+            $lines | Set-Content -LiteralPath $wrapperPath -Encoding UTF8 -ErrorAction Stop
+
+            foreach ($chg in $pendingFileChanges) {
+                $u = $chg.Update
+                $results += [PSCustomObject]@{
+                    Application = $u.Application
+                    Property    = $u.Property
+                    Before      = $u.CurrentTargetValue
+                    After       = $u.ReferenceValue
+                    Required    = $u.ReferenceValue
+                    Status      = "UPDATED"
+                    Message     = "Updated existing memory property safely."
+                    WrapperPath = $wrapperPath
+                    BackupPath  = $backupPath
+                }
+            }
+        }
+    }
+
+    return $results
+}
+
 # ==========================================================
 # COMPACT WINFORMS UI SETUP
 # ==========================================================
@@ -982,25 +1151,6 @@ function New-CompactInput ($LabelText, $LblX, $TxtX, $Width, $Y = 21) {
 $txtCustomer   = New-CompactInput "Customer:" 16 78 125 21
 $txtOld        = New-CompactInput "Old Server:" 215 285 160 21
 $txtNew        = New-CompactInput "New Server:" 457 530 160 21
-
-$lblPlatform = New-Object System.Windows.Forms.Label -Property @{
-    Text     = "Platform:"
-    Location = New-Object System.Drawing.Point(702, 24)
-    AutoSize = $true
-}
-$cmbPlatform = New-Object System.Windows.Forms.ComboBox -Property @{
-    Location      = New-Object System.Drawing.Point(762, 21)
-    Size          = New-Object System.Drawing.Size(94, 23)
-    DropDownStyle = "DropDownList"
-    BackColor     = [System.Drawing.Color]::FromArgb(45, 45, 48)
-    ForeColor     = [System.Drawing.Color]::White
-    FlatStyle     = "Flat"
-}
-[void]$cmbPlatform.Items.Add("Windows")
-[void]$cmbPlatform.Items.Add("Linux")
-$cmbPlatform.SelectedIndex = 0
-$grpInput.Controls.Add($lblPlatform)
-$grpInput.Controls.Add($cmbPlatform)
 
 # ==========================================================
 # MULTIPLE MANUAL MRT PAIRS
@@ -1078,11 +1228,13 @@ function New-ActionBtn ($Text, $X, $Width, $Color) {
     return $btn
 }
 
-$btnRun         = New-ActionBtn "Run Validation" 16 145 ([System.Drawing.Color]::FromArgb(22, 163, 74))
-$btnExportHtml  = New-ActionBtn "Export HTML" 170 135 ([System.Drawing.Color]::FromArgb(37, 99, 235))
-$btnExportTxt   = New-ActionBtn "Export TXT" 314 125 ([System.Drawing.Color]::FromArgb(30, 64, 175))
-$btnCopySummary = New-ActionBtn "Copy Summary" 448 135 ([System.Drawing.Color]::FromArgb(79, 70, 229))
-$btnClear       = New-ActionBtn "Clear" 592 100 ([System.Drawing.Color]::FromArgb(71, 85, 105))
+$btnRun                = New-ActionBtn "Read / Validate" 16 145 ([System.Drawing.Color]::FromArgb(22, 163, 74))
+$btnApplyMemoryUpdates = New-ActionBtn "Apply Memory Updates" 170 175 ([System.Drawing.Color]::FromArgb(185, 28, 28))
+$btnApplyMemoryUpdates.Enabled = $false
+$btnExportHtml         = New-ActionBtn "Export HTML" 354 125 ([System.Drawing.Color]::FromArgb(37, 99, 235))
+$btnExportTxt          = New-ActionBtn "Export TXT" 488 115 ([System.Drawing.Color]::FromArgb(30, 64, 175))
+$btnCopySummary        = New-ActionBtn "Copy Summary" 612 130 ([System.Drawing.Color]::FromArgb(79, 70, 229))
+$btnClear              = New-ActionBtn "Clear" 751 105 ([System.Drawing.Color]::FromArgb(71, 85, 105))
 
 $statusBar = New-Object System.Windows.Forms.StatusStrip -Property @{
     BackColor  = [System.Drawing.Color]::FromArgb(38, 38, 42)
@@ -1282,6 +1434,9 @@ $btnManageManualPairs.Add_Click({
         $cmbPairNew.Text = ""
         Refresh-ManualPairGrid
         Refresh-AvailableMrtOptions
+        $script:PendingMemoryUpdates = @()
+        $btnApplyMemoryUpdates.Enabled = $false
+        $script:LastReportData = $null
         $cmbPairOld.Focus()
     })
 
@@ -1301,6 +1456,9 @@ $btnManageManualPairs.Add_Click({
             $script:ManualMrtPairs.RemoveAt($rowIndex)
             Refresh-ManualPairGrid
             Refresh-AvailableMrtOptions
+            $script:PendingMemoryUpdates = @()
+            $btnApplyMemoryUpdates.Enabled = $false
+            $script:LastReportData = $null
         }
     })
 
@@ -1350,6 +1508,8 @@ $clearManualPairsForServerChange = {
         $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGray
         $lblManualStatus.Text = "Manual pairs cleared because the server selection changed."
     }
+    $script:PendingMemoryUpdates = @()
+    $btnApplyMemoryUpdates.Enabled = $false
 }
 $txtOld.Add_TextChanged($clearManualPairsForServerChange)
 $txtNew.Add_TextChanged($clearManualPairsForServerChange)
@@ -1364,6 +1524,9 @@ $btnClear.Add_Click({
     $txtOld.Clear()
     $txtNew.Clear()
     $script:ManualMrtPairs.Clear()
+    $script:PendingMemoryUpdates = @()
+    $script:LastReportData = $null
+    $btnApplyMemoryUpdates.Enabled = $false
     $lblManualPairCount.Text = "0 added"
     $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGray
     $lblManualStatus.Text = "Optional. Add pairs only when automatic matching does not find the relationship."
@@ -1372,7 +1535,7 @@ $btnClear.Add_Click({
     $statusPill.Text = "[ READY ]"
     $statusPill.BackColor = [System.Drawing.Color]::Transparent
     $statusPill.ForeColor = [System.Drawing.Color]::LightGray
-    $statusText.Text = "Enter server names and click Run Validation"
+    $statusText.Text = "Enter server names and click Read / Validate"
 })
 
 $btnCopySummary.Add_Click({
@@ -1430,9 +1593,11 @@ $script:LastReportData = $null
 
 $btnRun.Add_Click({
     $output.Clear()
+    $script:PendingMemoryUpdates = @()
+    $btnApplyMemoryUpdates.Enabled = $false
+    $script:LastReportData = $null
     $OldServer = $txtOld.Text.Trim()
     $NewServer = $txtNew.Text.Trim()
-    $SelectedPlatform = if ($cmbPlatform.SelectedItem) { $cmbPlatform.SelectedItem.ToString() } else { "Windows" }
 
     if (!$OldServer -and !$NewServer) {
         [System.Windows.Forms.MessageBox]::Show(
@@ -1446,12 +1611,6 @@ $btnRun.Add_Click({
         $TargetServer = if ($NewServer) { $NewServer } else { $OldServer }
         $OldServer = $TargetServer
         $NewServer = $TargetServer
-    }
-
-    if ($SelectedPlatform -eq "Linux") {
-        [System.Windows.Forms.MessageBox]::Show("Linux collection is not yet implemented. Select Windows to run validation.", "Platform Not Yet Implemented") | Out-Null
-        $statusText.Text = "Linux platform selected (collection support pending)"
-        return
     }
 
     $btnRun.Enabled = $false
@@ -1745,6 +1904,7 @@ $btnRun.Add_Click({
         $RequiredMissingOnNew       = @()
         $ValidationActions          = @()
         $script:FixRecommendations  = @()
+        $script:PendingMemoryUpdates = @()
         $sectionFailures            = New-Object 'System.Collections.Generic.HashSet[string]'
         $sectionWarnings            = New-Object 'System.Collections.Generic.HashSet[string]'
         $distinctMrt                = @()
@@ -1762,7 +1922,7 @@ $btnRun.Add_Click({
         # REPORT BUILDING
         # ==========================================================
         $Report.Add("====================================================================================")
-        $Report.Add(("ENVIRONMENT VALIDATION REPORT v{0,-21} [MODE: STRICTLY READ-ONLY]" -f $ToolVersion))
+        $Report.Add(("ENVIRONMENT VALIDATION REPORT v{0,-21} [MODE: READ VALIDATION / APPROVED MEMORY UPDATE]" -f $ToolVersion))
         $Report.Add("====================================================================================")
         $Report.Add(("Customer   : {0}" -f $txtCustomer.Text))
         $Report.Add(("Evidence ID: {0}" -f $EvidenceID))
@@ -1772,7 +1932,7 @@ $btnRun.Add_Click({
             $Report.Add(("Reference  : {0,-24} Target: {1}" -f $OldServer, $NewServer))
         }
         $Report.Add(("Date      : {0,-24} Changes   : 0 Files / 0 Services Modified" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
-        $Report.Add(("Platform  : {0}" -f $SelectedPlatform))
+        $Report.Add("Platform  : Windows")
         $Report.Add(("OS        : {0}" -f $NewData.Metrics.OSCaption))
         $quickSummaryInsertIdx = $Report.Count
 
@@ -1780,7 +1940,7 @@ $btnRun.Add_Click({
         Add-ReportSection -Report $Report -Title "ENVIRONMENT INVENTORY"
         $amqInstalledInv = if ($NewData.AmqFolders -and $NewData.AmqFolders.Count -gt 0) { "YES" } else { "NO" }
         $svcCountInv = if ($NewData.AllMuleServices -and $NewData.AllMuleServices.Count -gt 0) { $NewData.AllMuleServices.Count } else { $NewData.Applications.Count }
-        $Report.Add(("Platform         : {0}" -f $SelectedPlatform))
+        $Report.Add("Platform         : Windows")
         $Report.Add(("Hostname         : {0}" -f $NewData.Metrics.HostName))
         $Report.Add(("Applications     : {0}" -f $NewData.Applications.Count))
         $Report.Add(("Services         : {0}" -f $svcCountInv))
@@ -2288,7 +2448,7 @@ $btnRun.Add_Click({
                 "5.$idx WRAPPER CONFIGURATION : $($pair.Key) ($($pair.NewApp.ServiceName))"
             }
             $newWrapPath = if ($pair.NewApp.WrapperFile) { $pair.NewApp.WrapperFile } elseif ($pair.NewApp.RuntimeRoot) { "$($pair.NewApp.RuntimeRoot)\Mule\conf\wrapper.conf" } else { "" }
-            $wOk = Add-WrapperTable -Report $Report -Title $tableTitle -OldContent $pair.OldApp.WrapperLines -NewContent $pair.NewApp.WrapperLines -AppName $pair.Key -WrapperPath $newWrapPath -NewJmxListening ([bool]$pair.NewApp.JmxListening) -SingleServerMode $SingleServerMode
+            $wOk = Add-WrapperTable -Report $Report -Title $tableTitle -OldContent $pair.OldApp.WrapperLines -NewContent $pair.NewApp.WrapperLines -AppName $pair.Key -WrapperPath $newWrapPath -NewJmxListening ([bool]$pair.NewApp.JmxListening) -SingleServerMode $SingleServerMode -ReferenceServiceName $pair.OldApp.ServiceName -TargetServiceName $pair.NewApp.ServiceName
             if ($wOk) {
                 $wrapPassCount++
             } else {
@@ -2556,6 +2716,7 @@ $btnRun.Add_Click({
             OnlyOnNew            = $OnlyOnNew
             RequiredMissingOnNew = $RequiredMissingOnNew
             FixRecommendations   = $script:FixRecommendations
+            PendingMemoryUpdates = @($script:PendingMemoryUpdates)
             ValidationActions    = $ValidationActions
             ActionableLogs       = $actionableLogs
             MappingOk            = $mappingSectionOk
@@ -2567,6 +2728,11 @@ $btnRun.Add_Click({
             WrapperTotalCount    = $matchedPairs.Count
             AmqUrls              = $AmqUrls
             FullReportText       = $output.Text
+        }
+
+        $btnApplyMemoryUpdates.Enabled = (-not $SingleServerMode -and $script:PendingMemoryUpdates.Count -gt 0)
+        if ($script:PendingMemoryUpdates.Count -gt 0) {
+            $statusText.Text = "$($script:PendingMemoryUpdates.Count) eligible memory difference(s) found. Review and use Apply Memory Updates if authorized."
         }
     } catch {
         $output.Text = @"
@@ -2589,6 +2755,175 @@ $($_.InvocationInfo.Line)
     } finally {
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
         $btnRun.Enabled = $true
+    }
+})
+
+$btnApplyMemoryUpdates.Add_Click({
+    if ($null -eq $script:LastReportData) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Run Read / Validate before applying memory updates.",
+            "Validation Required",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information
+        ) | Out-Null
+        return
+    }
+
+    $updates = @(
+        $script:LastReportData.PendingMemoryUpdates |
+        Where-Object {
+            $_.UpdateEligible -eq $true -and
+            $_.Property -in @("InitMemory", "MaxMemory", "MetaspaceSize", "MaxMetaspaceSize")
+        }
+    )
+
+    if ($updates.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "No eligible memory differences were found.`n`nOnly existing Target memory properties with different Reference values can be updated.",
+            "No Memory Updates",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information
+        ) | Out-Null
+        $btnApplyMemoryUpdates.Enabled = $false
+        return
+    }
+
+    $targetServer = [string]$script:LastReportData.NewServer
+
+    # Prevent stale validation data from being used against a different Target entry.
+    if ($txtNew.Text.Trim() -ine $targetServer) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "The Target server entry changed after validation.`n`nRun Read / Validate again before applying updates.",
+            "Fresh Validation Required",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning
+        ) | Out-Null
+        $btnApplyMemoryUpdates.Enabled = $false
+        return
+    }
+
+    $affectedFiles = @($updates | Select-Object -ExpandProperty TargetWrapperPath -Unique)
+    $affectedMrts  = @($updates | Select-Object -ExpandProperty TargetServiceName -Unique)
+
+    $confirmation = New-Object 'System.Collections.Generic.List[string]'
+    $confirmation.Add("PERMISSION REQUIRED")
+    $confirmation.Add("")
+    $confirmation.Add("Update existing memory values in wrapper.conf on the Target Server?")
+    $confirmation.Add("")
+    $confirmation.Add("Target Server : $targetServer")
+    $confirmation.Add("MRTs affected : $($affectedMrts.Count)")
+    $confirmation.Add("Files affected: $($affectedFiles.Count)")
+    $confirmation.Add("Values affected: $($updates.Count)")
+    $confirmation.Add("")
+    $confirmation.Add("Allowed: InitMemory, MaxMemory, MetaspaceSize and MaxMetaspaceSize only.")
+    $confirmation.Add("Missing properties will not be added.")
+    $confirmation.Add("Other wrapper properties will not be changed.")
+    $confirmation.Add("Services will not be restarted.")
+    $confirmation.Add("")
+    $confirmation.Add("Proposed changes preview:")
+    $confirmation.Add("")
+
+    $previewLimit = 5
+    $previewUpdates = @($updates | Select-Object -First $previewLimit)
+    foreach ($update in $previewUpdates) {
+        $confirmation.Add(
+            "$($update.TargetServiceName) | $($update.Property): $($update.CurrentTargetValue) -> $($update.ReferenceValue)"
+        )
+    }
+
+    $remainingCount = $updates.Count - $previewUpdates.Count
+    if ($remainingCount -gt 0) {
+        $confirmation.Add("")
+        $confirmation.Add("... plus $remainingCount additional approved memory change(s).")
+    }
+
+    $confirmation.Add("")
+    $confirmation.Add("Do you authorize all $($updates.Count) changes?")
+
+    # Permission is requested before any Target file modification.
+    $permission = [System.Windows.Forms.MessageBox]::Show(
+        ($confirmation -join [Environment]::NewLine),
+        "Confirm Memory Configuration Update",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
+    )
+
+    if ($permission -ne [System.Windows.Forms.DialogResult]::Yes) {
+        $statusText.Text = "Memory update cancelled. No files were modified."
+        return
+    }
+
+    try {
+        $btnApplyMemoryUpdates.Enabled = $false
+        $btnRun.Enabled = $false
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $statusPill.Text = "[ UPDATING ]"
+        $statusPill.ForeColor = [System.Drawing.Color]::Orange
+        $statusText.Text = "Updating approved Target memory values..."
+        $form.Refresh()
+
+        $updateResults = @(
+            Invoke-Command -ComputerName $targetServer -ScriptBlock $MemoryUpdateScriptBlock -ArgumentList (,$updates) -ErrorAction Stop
+        )
+
+        $updated = @($updateResults | Where-Object { $_.Status -eq "UPDATED" })
+        $skipped = @($updateResults | Where-Object { $_.Status -in @("SKIPPED", "NO CHANGE") })
+        $failed  = @($updateResults | Where-Object { $_.Status -eq "FAILED" })
+        $backups = @($updateResults | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.BackupPath) } | Select-Object -ExpandProperty BackupPath -Unique)
+
+        $execution = New-Object 'System.Collections.Generic.List[string]'
+        $execution.Add("")
+        $execution.Add("MEMORY UPDATE EXECUTION")
+        $execution.Add(("-" * 84))
+        $execution.Add("Target Server      : $targetServer")
+        $execution.Add("MRTs Processed     : $($affectedMrts.Count)")
+        $execution.Add("Properties Updated : $($updated.Count)")
+        $execution.Add("Skipped            : $($skipped.Count)")
+        $execution.Add("Failed             : $($failed.Count)")
+        $execution.Add("Backups Created    : $($backups.Count)")
+        $execution.Add("Services Restarted : 0")
+
+        foreach ($result in $updateResults) {
+            $execution.Add("")
+            $execution.Add("[$($result.Status)] $($result.Application) / $($result.Property)")
+            $execution.Add("Before  : $($result.Before)")
+            $execution.Add("After   : $($result.After)")
+            $execution.Add("Required: $($result.Required)")
+            $execution.Add("File    : $($result.WrapperPath)")
+            if ($result.BackupPath) {
+                $execution.Add("Backup  : $($result.BackupPath)")
+            }
+            $execution.Add("Message : $($result.Message)")
+        }
+
+        $output.AppendText([Environment]::NewLine + ($execution -join [Environment]::NewLine))
+
+        if ($failed.Count -eq 0) {
+            $statusPill.Text = "[ UPDATED ]"
+            $statusPill.ForeColor = [System.Drawing.Color]::LightGreen
+            $statusText.Text = "Memory updates completed. Run Read / Validate again to verify."
+        } else {
+            $statusPill.Text = "[ UPDATE REVIEW REQUIRED ]"
+            $statusPill.ForeColor = [System.Drawing.Color]::OrangeRed
+            $statusText.Text = "Some memory updates failed. Review the execution results, then run validation again."
+        }
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Memory update failed:`n`n$($_.Exception.Message)",
+            "Update Failed",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+        $statusPill.Text = "[ UPDATE FAILED ]"
+        $statusPill.ForeColor = [System.Drawing.Color]::Red
+        $statusText.Text = "Memory update did not complete successfully."
+    } finally {
+        # Always invalidate collected data after any write attempt.
+        $script:PendingMemoryUpdates = @()
+        $script:LastReportData = $null
+        $btnApplyMemoryUpdates.Enabled = $false
+        $btnRun.Enabled = $true
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
     }
 })
 
@@ -3246,7 +3581,7 @@ $btnExportHtml.Add_Click({
     grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
     gap: 18px;
     margin-bottom: 22px;
-    align-items: stretch;
+    align-items: start;
   }
 
   .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 20px; margin-bottom: 22px; align-items: start; }
@@ -3273,7 +3608,31 @@ $btnExportHtml.Add_Click({
   .section-body { padding: 16px 18px; flex: 1; }
 
   /* Checklist / Action Required Items */
-  .checklist-grid { display: flex; flex-direction: column; gap: 8px; }
+  .checklist-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 320px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-right: 8px;
+    scrollbar-width: thin;
+    scrollbar-color: #374151 var(--bg-subtle);
+  }
+  .checklist-grid::-webkit-scrollbar {
+    width: 8px;
+  }
+  .checklist-grid::-webkit-scrollbar-track {
+    background: var(--bg-subtle);
+    border-radius: 8px;
+  }
+  .checklist-grid::-webkit-scrollbar-thumb {
+    background: #374151;
+    border-radius: 8px;
+  }
+  .checklist-grid::-webkit-scrollbar-thumb:hover {
+    background: #4b5563;
+  }
   .check-item {
     display: flex;
     align-items: center;
