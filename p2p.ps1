@@ -314,32 +314,46 @@ function Add-WrapperTable {
     }
 
     if ($Title -match "GGSVC") {
-        $svcPresent = ($NewParsed.MuleDeployApplications -eq "connect-config-service")
-        $svcStatus  = if ($svcPresent) { "[PASS]" } else { "[FAIL]" }
+        $oldDeployValue = $OldParsed.MuleDeployApplications
+        $newDeployValue = $NewParsed.MuleDeployApplications
+        $oldDeployConfigured = ($oldDeployValue -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($oldDeployValue))
+        $newDeployConfigured = ($newDeployValue -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($newDeployValue))
 
         if ($SingleServerMode) {
-            $Report.Add(("{0,-28} {1,-24} {2}" -f "MuleDeployApplications", $(if ($svcPresent) { "connect-config-service" } else { $NewParsed.MuleDeployApplications }), $svcStatus))
+            $svcStatus = if ($newDeployConfigured) { "[PASS]" } else { "[INFO]" }
+            $Report.Add(("{0,-28} {1,-24} {2}" -f "MuleDeployApplications", $(if ($newDeployConfigured) { $newDeployValue } else { "Not Configured" }), $svcStatus))
         } else {
+            if ($oldDeployConfigured -and $newDeployConfigured -and $oldDeployValue -ieq $newDeployValue) {
+                $svcStatus = "[PASS]"
+            } elseif ($oldDeployConfigured -and -not $newDeployConfigured) {
+                $svcStatus = "[FAIL]"
+                $allPassed = $false
+            } elseif (-not $oldDeployConfigured -and $newDeployConfigured) {
+                $svcStatus = "[INFO]"
+            } elseif (-not $oldDeployConfigured -and -not $newDeployConfigured) {
+                $svcStatus = "[PASS]"
+            } else {
+                $svcStatus = "[FAIL]"
+                $allPassed = $false
+            }
+
             $Report.Add(
                 ("{0,-22} {1,-14} {2,-14} {3}" -f
                 "MuleDeployApplications",
-                $(if ($OldParsed.MuleDeployApplications -eq "connect-config-service") { "Present" } else { "-" }),
-                $(if ($svcPresent) { "Present" } else { "Missing" }),
+                $(if ($oldDeployConfigured) { $oldDeployValue } else { "Not Configured" }),
+                $(if ($newDeployConfigured) { $newDeployValue } else { "Not Configured" }),
                 $svcStatus)
             )
-        }
 
-        if (-not $svcPresent) {
-            $allPassed = $false
-            if (-not $SingleServerMode) {
+            if ($svcStatus -eq "[FAIL]") {
                 $script:FixRecommendations += [PSCustomObject]@{
                     Application = $appLabel
                     Property    = "MuleDeployApplications"
-                    OldValue    = $OldParsed.MuleDeployApplications
-                    NewValue    = $NewParsed.MuleDeployApplications
+                    OldValue    = $oldDeployValue
+                    NewValue    = $newDeployValue
                     WrapperPath = $WrapperPath
                     SourceLine  = ""
-                    Required    = "-Dmule.deploy.applications=connect-config-service"
+                    Required    = "-Dmule.deploy.applications=$oldDeployValue"
                 }
             }
         }
@@ -988,18 +1002,45 @@ $cmbPlatform.SelectedIndex = 0
 $grpInput.Controls.Add($lblPlatform)
 $grpInput.Controls.Add($cmbPlatform)
 
-# Row 2: Manual Application Comparison (Optional override when auto-match fails)
+# ==========================================================
+# MULTIPLE MANUAL MRT PAIRS
+# ==========================================================
 $lblManualHint = New-Object System.Windows.Forms.Label -Property @{
-    Text      = "Manual Pair (Opt):"
-    Location  = New-Object System.Drawing.Point(16, 56)
+    Text      = "Manual MRT Pairs:"
+    Location  = New-Object System.Drawing.Point(16, 58)
     AutoSize  = $true
     ForeColor = [System.Drawing.Color]::DeepSkyBlue
     Font      = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
 }
 $grpInput.Controls.Add($lblManualHint)
 
-$txtManualOld  = New-CompactInput "Old Application:" 245 350 200 53
-$txtManualNew  = New-CompactInput "New Service:" 565 658 213 53
+$lblManualPairCount = New-Object System.Windows.Forms.Label -Property @{
+    Text      = "0 added"
+    Location  = New-Object System.Drawing.Point(126, 58)
+    Size      = New-Object System.Drawing.Size(65, 20)
+    ForeColor = [System.Drawing.Color]::LightGray
+}
+$grpInput.Controls.Add($lblManualPairCount)
+
+$btnManageManualPairs = New-Object System.Windows.Forms.Button -Property @{
+    Text      = "Add / Manage MRT Pairs"
+    Location  = New-Object System.Drawing.Point(198, 52)
+    Size      = New-Object System.Drawing.Size(185, 27)
+    BackColor = [System.Drawing.Color]::FromArgb(30, 64, 175)
+    ForeColor = [System.Drawing.Color]::White
+    FlatStyle = "Flat"
+    Cursor    = [System.Windows.Forms.Cursors]::Hand
+}
+$btnManageManualPairs.FlatAppearance.BorderSize = 0
+$grpInput.Controls.Add($btnManageManualPairs)
+
+$lblManualStatus = New-Object System.Windows.Forms.Label -Property @{
+    Text      = "Optional. Add pairs only when automatic matching does not find the relationship."
+    Location  = New-Object System.Drawing.Point(395, 57)
+    Size      = New-Object System.Drawing.Size(455, 20)
+    ForeColor = [System.Drawing.Color]::DarkGray
+}
+$grpInput.Controls.Add($lblManualStatus)
 
 $grpOutput = New-Object System.Windows.Forms.GroupBox -Property @{
     Text      = "Environment Validation Report"
@@ -1072,6 +1113,248 @@ $progressBar = New-Object System.Windows.Forms.ToolStripProgressBar -Property @{
 $form.Controls.AddRange(@($lblHeader, $grpInput, $grpOutput, $statusBar))
 
 # ==========================================================
+# MANUAL MRT PAIR MANAGER
+# ==========================================================
+$btnManageManualPairs.Add_Click({
+    $pairForm = New-Object System.Windows.Forms.Form -Property @{
+        Text            = "Manual MRT Pair Manager"
+        Size            = New-Object System.Drawing.Size(760, 455)
+        StartPosition   = "CenterParent"
+        BackColor       = [System.Drawing.Color]::FromArgb(24, 24, 27)
+        ForeColor       = [System.Drawing.Color]::White
+        Font            = New-Object System.Drawing.Font("Segoe UI", 9)
+        FormBorderStyle = "FixedDialog"
+        MaximizeBox     = $false
+        MinimizeBox     = $false
+    }
+
+    $pairInfo = New-Object System.Windows.Forms.Label -Property @{
+        Text      = "Add old/reference MRT and target running MRT pairs. Manual pairing confirms the relationship only; all normal validation checks will still run."
+        Location  = New-Object System.Drawing.Point(16, 15)
+        Size      = New-Object System.Drawing.Size(710, 42)
+        ForeColor = [System.Drawing.Color]::Gainsboro
+    }
+
+    $lblPairOld = New-Object System.Windows.Forms.Label -Property @{
+        Text      = "Reference / Old MRT"
+        Location  = New-Object System.Drawing.Point(16, 69)
+        AutoSize  = $true
+        ForeColor = [System.Drawing.Color]::DeepSkyBlue
+    }
+    $cmbPairOld = New-Object System.Windows.Forms.ComboBox -Property @{
+        Location      = New-Object System.Drawing.Point(16, 91)
+        Size          = New-Object System.Drawing.Size(275, 24)
+        BackColor     = [System.Drawing.Color]::FromArgb(45, 45, 48)
+        ForeColor     = [System.Drawing.Color]::White
+        FlatStyle     = "Flat"
+        DropDownStyle = "DropDown"
+    }
+
+    $lblPairNew = New-Object System.Windows.Forms.Label -Property @{
+        Text      = "Target / New MRT Service"
+        Location  = New-Object System.Drawing.Point(307, 69)
+        AutoSize  = $true
+        ForeColor = [System.Drawing.Color]::DeepSkyBlue
+    }
+    $cmbPairNew = New-Object System.Windows.Forms.ComboBox -Property @{
+        Location      = New-Object System.Drawing.Point(307, 91)
+        Size          = New-Object System.Drawing.Size(275, 24)
+        BackColor     = [System.Drawing.Color]::FromArgb(45, 45, 48)
+        ForeColor     = [System.Drawing.Color]::White
+        FlatStyle     = "Flat"
+        DropDownStyle = "DropDown"
+    }
+
+    $btnAddManualPair = New-Object System.Windows.Forms.Button -Property @{
+        Text      = "Add Pair"
+        Location  = New-Object System.Drawing.Point(598, 89)
+        Size      = New-Object System.Drawing.Size(125, 28)
+        BackColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
+        ForeColor = [System.Drawing.Color]::White
+        FlatStyle = "Flat"
+    }
+    $btnAddManualPair.FlatAppearance.BorderSize = 0
+
+    $gridManualPairs = New-Object System.Windows.Forms.DataGridView -Property @{
+        Location                = New-Object System.Drawing.Point(16, 135)
+        Size                    = New-Object System.Drawing.Size(707, 210)
+        BackgroundColor         = [System.Drawing.Color]::FromArgb(12, 12, 12)
+        ForeColor               = [System.Drawing.Color]::White
+        GridColor               = [System.Drawing.Color]::FromArgb(63, 63, 70)
+        BorderStyle             = "FixedSingle"
+        ReadOnly                = $true
+        AllowUserToAddRows      = $false
+        AllowUserToDeleteRows   = $false
+        AllowUserToResizeRows   = $false
+        MultiSelect             = $false
+        SelectionMode           = "FullRowSelect"
+        RowHeadersVisible       = $false
+        AutoGenerateColumns     = $false
+        AutoSizeColumnsMode     = "Fill"
+    }
+    $gridManualPairs.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(31, 41, 55)
+    $gridManualPairs.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::White
+    $gridManualPairs.ColumnHeadersDefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(31, 41, 55)
+    $gridManualPairs.EnableHeadersVisualStyles = $false
+
+    $oldColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+    $oldColumn.Name = "OldMrt"
+    $oldColumn.HeaderText = "Reference / Old MRT"
+    $oldColumn.DataPropertyName = "OldMrt"
+
+    $newColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+    $newColumn.Name = "NewMrt"
+    $newColumn.HeaderText = "Target / New MRT"
+    $newColumn.DataPropertyName = "NewMrt"
+
+    $statusColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+    $statusColumn.Name = "Verification"
+    $statusColumn.HeaderText = "Mapping Status"
+    $statusColumn.DataPropertyName = "Verification"
+    $statusColumn.FillWeight = 55
+
+    [void]$gridManualPairs.Columns.Add($oldColumn)
+    [void]$gridManualPairs.Columns.Add($newColumn)
+    [void]$gridManualPairs.Columns.Add($statusColumn)
+
+    function Refresh-ManualPairGrid {
+        $gridManualPairs.Rows.Clear()
+        foreach ($pair in $script:ManualMrtPairs) {
+            [void]$gridManualPairs.Rows.Add($pair.OldMrt, $pair.NewMrt, "MANUALLY VERIFIED")
+        }
+        $lblManualPairCount.Text = "$($script:ManualMrtPairs.Count) added"
+        if ($script:ManualMrtPairs.Count -gt 0) {
+            $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGreen
+        } else {
+            $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGray
+        }
+    }
+
+    function Refresh-AvailableMrtOptions {
+        $cmbPairOld.Items.Clear()
+        $cmbPairNew.Items.Clear()
+        $cmbPairOld.Text = ""
+        $cmbPairNew.Text = ""
+
+        $usedOld = @($script:ManualMrtPairs | ForEach-Object { $_.OldMrt })
+        $usedNew = @($script:ManualMrtPairs | ForEach-Object { $_.NewMrt })
+
+        $oldOptions = @($script:AvailableOldMRTs | Where-Object { $_.ServiceName -notin $usedOld })
+        $newOptions = @($script:AvailableNewMRTs | Where-Object { $_.ServiceName -notin $usedNew -and $_.DisplayName -notin $usedNew })
+
+        foreach ($oldItem in $oldOptions) {
+            [void]$cmbPairOld.Items.Add($oldItem.ServiceName)
+        }
+        foreach ($newItem in $newOptions) {
+            $newDisplay = if ($newItem.DisplayName) { $newItem.DisplayName } else { $newItem.ServiceName }
+            [void]$cmbPairNew.Items.Add($newDisplay)
+        }
+
+        if ($cmbPairOld.Items.Count -gt 0) { $cmbPairOld.SelectedIndex = 0 }
+        if ($cmbPairNew.Items.Count -gt 0) { $cmbPairNew.SelectedIndex = 0 }
+    }
+
+    $btnAddManualPair.Add_Click({
+        $oldValue = $cmbPairOld.Text.Trim()
+        $newValue = $cmbPairNew.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($oldValue) -or [string]::IsNullOrWhiteSpace($newValue)) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Enter both the Reference/Old MRT and Target/New MRT.",
+                "Missing MRT Pair"
+            ) | Out-Null
+            return
+        }
+        $duplicate = @($script:ManualMrtPairs | Where-Object { $_.OldMrt -ieq $oldValue -or $_.NewMrt -ieq $newValue }).Count -gt 0
+        if ($duplicate) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "This Reference MRT or Target MRT is already used in another manual pair.",
+                "Duplicate MRT Pair"
+            ) | Out-Null
+            return
+        }
+        $manualPairEntry = [PSCustomObject]@{
+            OldMrt       = $oldValue
+            NewMrt       = $newValue
+            Verification = "MANUALLY VERIFIED"
+        }
+        [void]$script:ManualMrtPairs.Add([PSObject]$manualPairEntry)
+        $cmbPairOld.Text = ""
+        $cmbPairNew.Text = ""
+        Refresh-ManualPairGrid
+        Refresh-AvailableMrtOptions
+        $cmbPairOld.Focus()
+    })
+
+    $btnRemoveManualPair = New-Object System.Windows.Forms.Button -Property @{
+        Text      = "Remove Selected"
+        Location  = New-Object System.Drawing.Point(16, 360)
+        Size      = New-Object System.Drawing.Size(145, 30)
+        BackColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
+        ForeColor = [System.Drawing.Color]::White
+        FlatStyle = "Flat"
+    }
+    $btnRemoveManualPair.FlatAppearance.BorderSize = 0
+    $btnRemoveManualPair.Add_Click({
+        if ($gridManualPairs.SelectedRows.Count -eq 0) { return }
+        $rowIndex = $gridManualPairs.SelectedRows[0].Index
+        if ($rowIndex -ge 0 -and $rowIndex -lt $script:ManualMrtPairs.Count) {
+            $script:ManualMrtPairs.RemoveAt($rowIndex)
+            Refresh-ManualPairGrid
+            Refresh-AvailableMrtOptions
+        }
+    })
+
+    $btnSaveManualPairs = New-Object System.Windows.Forms.Button -Property @{
+        Text         = "Save Pairs"
+        Location     = New-Object System.Drawing.Point(598, 360)
+        Size         = New-Object System.Drawing.Size(125, 30)
+        BackColor    = [System.Drawing.Color]::FromArgb(37, 99, 235)
+        ForeColor    = [System.Drawing.Color]::White
+        FlatStyle    = "Flat"
+        DialogResult = [System.Windows.Forms.DialogResult]::OK
+    }
+    $btnSaveManualPairs.FlatAppearance.BorderSize = 0
+
+    $pairForm.AcceptButton = $btnAddManualPair
+    $pairForm.CancelButton = $btnSaveManualPairs
+    $pairForm.Controls.AddRange(@(
+        $pairInfo,
+        $lblPairOld,
+        $cmbPairOld,
+        $lblPairNew,
+        $cmbPairNew,
+        $btnAddManualPair,
+        $gridManualPairs,
+        $btnRemoveManualPair,
+        $btnSaveManualPairs
+    ))
+
+    Refresh-ManualPairGrid
+    Refresh-AvailableMrtOptions
+    [void]$pairForm.ShowDialog($form)
+
+    $lblManualPairCount.Text = "$($script:ManualMrtPairs.Count) added"
+    if ($script:ManualMrtPairs.Count -gt 0) {
+        $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGreen
+        $lblManualStatus.Text = "Manual pairs saved. Run validation to compare them."
+    } else {
+        $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGray
+        $lblManualStatus.Text = "Optional. Add pairs only when automatic matching does not find the relationship."
+    }
+})
+
+$clearManualPairsForServerChange = {
+    if ($script:ManualMrtPairs.Count -gt 0) {
+        $script:ManualMrtPairs.Clear()
+        $lblManualPairCount.Text = "0 added"
+        $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGray
+        $lblManualStatus.Text = "Manual pairs cleared because the server selection changed."
+    }
+}
+$txtOld.Add_TextChanged($clearManualPairsForServerChange)
+$txtNew.Add_TextChanged($clearManualPairsForServerChange)
+
+# ==========================================================
 # BUTTON EVENTS
 # ==========================================================
 
@@ -1080,8 +1363,10 @@ $btnClear.Add_Click({
     $txtCustomer.Clear()
     $txtOld.Clear()
     $txtNew.Clear()
-    $txtManualOld.Clear()
-    $txtManualNew.Clear()
+    $script:ManualMrtPairs.Clear()
+    $lblManualPairCount.Text = "0 added"
+    $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGray
+    $lblManualStatus.Text = "Optional. Add pairs only when automatic matching does not find the relationship."
     $progressBar.Value = 0
     $progressBar.Visible = $false
     $statusPill.Text = "[ READY ]"
@@ -1137,6 +1422,10 @@ $btnExportTxt.Add_Click({
 # RUN VALIDATION ENGINE
 # ==========================================================
 
+# Manual MRT mappings retained for the current UI session only.
+$script:ManualMrtPairs = New-Object 'System.Collections.Generic.List[PSObject]'
+$script:AvailableOldMRTs = @()
+$script:AvailableNewMRTs = @()
 $script:LastReportData = $null
 
 $btnRun.Add_Click({
@@ -1200,6 +1489,8 @@ $btnRun.Add_Click({
         $PairedApps = @()
         $MatchedNewSvcs = @()
         $manualPairActive = $false
+        $verifiedManualPairs = @()
+        $manualPairErrors = @()
 
         if ($SingleServerMode) {
             foreach ($app in $NewData.Applications) {
@@ -1245,59 +1536,140 @@ $btnRun.Add_Click({
             Select-Object -ExpandProperty ServiceName
         )
 
-        if (-not $SingleServerMode) {
-            # MANUAL COMPARISON OVERRIDE / FALLBACK
-            # Step 3 & 4: User selects Old Application from inventory and New Service from Running Mule Services list
-            $hasManualInputs = (-not [string]::IsNullOrWhiteSpace($txtManualOld.Text) -and -not [string]::IsNullOrWhiteSpace($txtManualNew.Text))
-
-            if ($hasManualInputs) {
-                $mOldRaw = $txtManualOld.Text.Trim()
-                $mNewRaw = $txtManualNew.Text.Trim()
-
-                # Find Old Application from OldData.Applications
-                $mOldClean = $mOldRaw -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
-                $manualOld = $OldData.Applications | Where-Object {
-                    $_.ServiceName -ieq $mOldRaw -or
-                    ($_.ServiceName -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', '') -ieq $mOldClean
-                } | Select-Object -First 1
-
-                # Match directly from NewData.AllMuleServices by DisplayName or ServiceName
-                $manualService = $NewData.AllMuleServices | Where-Object {
-                    $_.DisplayName -ieq $mNewRaw -or
-                    $_.DisplayName -like "*$mNewRaw*" -or
-                    $_.Name -ieq $mNewRaw -or
-                    $_.ServiceName -ieq $mNewRaw
-                } | Select-Object -First 1
-
-                if ($manualOld -and $manualService) {
-                    # Step 4: Direct Runtime Resolution - Use $manualService directly!
-                    # Its RuntimeRoot, WrapperFile, WrapperLines were already discovered by the collector
-                    $manualNew = $manualService
-
-                    # If an existing entry in Applications matches ServiceName or RuntimeRoot, link it for logs
-                    $appMatch = $NewData.Applications | Where-Object {
-                        $_.ServiceName -ieq $manualService.ServiceName -or
-                        ($manualService.RuntimeRoot -and $_.RuntimeRoot -ieq $manualService.RuntimeRoot)
-                    } | Select-Object -First 1
-
-                    if ($appMatch) {
-                        $manualNew = $appMatch
-                    }
-
-                    $manualKey = "$($manualOld.ServiceName) <-> $($manualService.DisplayName)"
-                    $manualPairObj = [PSCustomObject]@{
-                        Key         = $manualKey
-                        OldApp      = $manualOld
-                        NewApp      = $manualNew
-                        DisplayName = $manualService.DisplayName
-                        IsManual    = $true
-                    }
-                    $matchedPairs     = @($manualPairObj)
-                    $PairedApps       = @($manualPairObj)
-                    $unmatchedCount   = 0
-                    $manualPairActive = $true
+        $script:AvailableOldMRTs = @(
+            $OldData.Applications |
+            ForEach-Object {
+                [PSCustomObject]@{
+                    ServiceName = $_.ServiceName
+                    DisplayName = $_.ServiceName
+                    RuntimeRoot = $_.RuntimeRoot
                 }
             }
+        )
+        $script:AvailableNewMRTs = @(
+            $NewData.AllMuleServices |
+            ForEach-Object {
+                [PSCustomObject]@{
+                    ServiceName = $_.ServiceName
+                    DisplayName = $_.DisplayName
+                    RuntimeRoot = $_.RuntimeRoot
+                }
+            }
+        )
+
+        if ($null -eq $script:ManualMrtPairs) {
+            $script:ManualMrtPairs = New-Object 'System.Collections.Generic.List[PSObject]'
+        }
+        if (-not $SingleServerMode) {
+            # ======================================================
+            # MULTIPLE MANUAL MRT PAIRS
+            #
+            # Manual pairs supplement the automatic results.
+            # They do not replace automatic matches.
+            # ======================================================
+
+            foreach ($requestedPair in $script:ManualMrtPairs) {
+                $mOldRaw = ([string]$requestedPair.OldMrt).Trim()
+                $mNewRaw = ([string]$requestedPair.NewMrt).Trim()
+
+                $mOldClean = $mOldRaw -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
+
+                $manualOld = $OldData.Applications |
+                    Where-Object {
+                        $_.ServiceName -ieq $mOldRaw -or
+                        ($_.ServiceName -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', '') -ieq $mOldClean
+                    } |
+                    Select-Object -First 1
+
+                $manualService = $NewData.AllMuleServices |
+                    Where-Object {
+                        $_.DisplayName -ieq $mNewRaw -or
+                        $_.Name -ieq $mNewRaw -or
+                        $_.ServiceName -ieq $mNewRaw
+                    } |
+                    Select-Object -First 1
+
+                if (-not $manualOld) {
+                    $manualPairErrors += "Reference MRT '$mOldRaw' was not found."
+                    continue
+                }
+
+                if (-not $manualService) {
+                    $manualPairErrors += "Target MRT '$mNewRaw' was not found among running Mule services."
+                    continue
+                }
+
+                $manualNew = $NewData.Applications |
+                    Where-Object {
+                        $_.ServiceName -ieq $manualService.ServiceName -or
+                        ($manualService.RuntimeRoot -and $_.RuntimeRoot -ieq $manualService.RuntimeRoot)
+                    } |
+                    Select-Object -First 1
+
+                if (-not $manualNew) {
+                    $manualNew = $manualService
+                }
+
+                # Prevent one Reference or Target runtime from being paired twice.
+                $duplicatePair = @(
+                    $matchedPairs |
+                    Where-Object {
+                        $_.OldApp.ServiceName -ieq $manualOld.ServiceName -or
+                        $_.NewApp.ServiceName -ieq $manualNew.ServiceName
+                    }
+                ).Count -gt 0
+
+                if ($duplicatePair) {
+                    $sameExistingPair = @(
+                        $matchedPairs |
+                        Where-Object {
+                            $_.OldApp.ServiceName -ieq $manualOld.ServiceName -and
+                            $_.NewApp.ServiceName -ieq $manualNew.ServiceName
+                        }
+                    ).Count -gt 0
+
+                    if ($sameExistingPair) {
+                        continue
+                    }
+
+                    $manualPairErrors += "Manual pair '$mOldRaw -> $mNewRaw' could not be added because one of the MRTs is already paired."
+                    continue
+                }
+
+                $oldKey = Get-NormalizedAppKey -ServiceName $manualOld.ServiceName -RuntimeRoot $manualOld.RuntimeRoot
+                $newKey = Get-NormalizedAppKey -ServiceName $manualNew.ServiceName -RuntimeRoot $manualNew.RuntimeRoot
+                $manualDisplayKey = "$oldKey -> $newKey"
+
+                $manualPairObj = [PSCustomObject]@{
+                    Key          = $manualDisplayKey
+                    OldApp       = $manualOld
+                    NewApp       = $manualNew
+                    DisplayName  = $manualService.DisplayName
+                    IsManual     = $true
+                    MappingState = "MANUALLY VERIFIED"
+                }
+
+                $matchedPairs += $manualPairObj
+                $verifiedManualPairs += $manualPairObj
+                $manualPairActive = $true
+
+                # Remove obsolete unmatched entries for these newly paired MRTs.
+                $PairedApps = @(
+                    $PairedApps |
+                    Where-Object {
+                        -not ($_.OldApp -and $_.OldApp.ServiceName -ieq $manualOld.ServiceName -and -not $_.NewApp) -and
+                        -not ($_.NewApp -and $_.NewApp.ServiceName -ieq $manualNew.ServiceName -and -not $_.OldApp)
+                    }
+                )
+                $PairedApps += $manualPairObj
+            }
+
+            # Recalculate unmatched applications after automatic and manually verified pairs have been combined.
+            $matchedOldServices = @($matchedPairs | ForEach-Object { if ($_.OldApp) { $_.OldApp.ServiceName } })
+            $matchedNewServices = @($matchedPairs | ForEach-Object { if ($_.NewApp) { $_.NewApp.ServiceName } })
+            $unmatchedOldApps   = @($OldData.Applications | Where-Object { $_.ServiceName -notin $matchedOldServices })
+            $unmatchedNewApps   = @($NewData.Applications | Where-Object { $_.ServiceName -notin $matchedNewServices })
+            $unmatchedCount     = $unmatchedOldApps.Count + $unmatchedNewApps.Count
 
             # STEP 2: NO AUTOMATIC APPLICATION MATCH FOUND (AND NO VALID MANUAL PAIR) -> STOP IMMEDIATELY
             if ($matchedPairs.Count -eq 0 -and -not $manualPairActive) {
@@ -1336,15 +1708,22 @@ $btnRun.Add_Click({
                 }
 
                 $Report.Add("")
-                $Report.Add("STEP 3: Run Validation Again")
+                $Report.Add("STEP 3: Add One or More Manual MRT Pairs")
                 $Report.Add("------------------------------------------------------------------------------------")
-                if ($hasManualInputs) {
-                    $Report.Add("  The entered values could not be matched:")
-                    if (-not $manualOld) { $Report.Add("    - Old Application '$($txtManualOld.Text.Trim())' was not found in Old Server Applications.") }
-                    if (-not $manualService) { $Report.Add("    - New Service '$($txtManualNew.Text.Trim())' was not found in Running Mule Services list.") }
+                $Report.Add("  Click 'Add / Manage MRT Pairs' and map each Reference MRT to its corresponding Target running MRT.")
+                $Report.Add("")
+                $Report.Add("  Example:")
+                $Report.Add("    mule_ee_frep46 -> mule_ee_ggep")
+                $Report.Add("    mule_ee_frsvc46 -> mule_ee_ggsvc")
+                if ($manualPairErrors.Count -gt 0) {
                     $Report.Add("")
+                    $Report.Add("Manual Pair Errors:")
+                    foreach ($pairError in $manualPairErrors) {
+                        $Report.Add("  - $pairError")
+                    }
                 }
-                $Report.Add("  Enter Old Application and New Service into the fields above, then click 'Run Validation'.")
+                $Report.Add("")
+                $Report.Add("  After saving the manual pairs, click 'Run Validation' again.")
                 $Report.Add("====================================================================================")
 
                 $output.Text = $Report -join [Environment]::NewLine
@@ -1410,86 +1789,66 @@ $btnRun.Add_Click({
         $Report.Add(("Java             : {0}" -f $m.JavaVer))
 
         # 1. APPLICATION DISCOVERY & RUNTIME MAPPING
-        if ($manualPairActive) {
-            $newDisplay = if ($manualService.DisplayName) { $manualService.DisplayName } else { $manualNew.ServiceName }
-            Add-ReportSection -Report $Report -Title "1. APPLICATION DISCOVERY & RUNTIME MAPPING (MANUAL RESOLUTION)"
-            $Report.Add("MANUAL APPLICATION RESOLUTION")
-            $Report.Add("------------------------------------------------------------------------------------")
-            $Report.Add("Old Application")
-            $Report.Add("---------------")
-            $Report.Add("  $($manualOld.ServiceName)")
-            $Report.Add("  Runtime : $($manualOld.RuntimeRoot)")
-            $Report.Add("")
-            $appIdentity = if ($manualNew.RuntimeRoot) {
-                $folderName = Split-Path $manualNew.RuntimeRoot -Leaf
-                $clean = $folderName -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
-                if ($clean) { $clean } else { $folderName }
-            } elseif ($manualOld.ServiceName) {
-                $clean = $manualOld.ServiceName -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
-                if ($clean) { $clean } else { $manualOld.ServiceName }
-            } else { "N/A" }
-
-            $Report.Add("Selected New Service")
-            $Report.Add("--------------------")
-            $Report.Add("  $newDisplay")
-            $Report.Add("  ServiceName : $($manualService.ServiceName)")
-            $Report.Add("")
-            $Report.Add("Application Identity")
-            $Report.Add("--------------------")
-            $Report.Add("  $appIdentity")
-            $Report.Add("")
-            $Report.Add("Resolved Runtime")
-            $Report.Add("----------------")
-            $Report.Add("  $($manualNew.RuntimeRoot)")
-            $Report.Add("")
-            $Report.Add("Status : [PASS] Manual Selection Applied & Verified")
-            $Report.Add("------------------------------------------------------------------------------------")
-            $mappingSectionOk = $true
-        } else {
-            Add-ReportSection -Report $Report -Title "1. APPLICATION DISCOVERY & RUNTIME MAPPING"
-            if ($SingleServerMode) {
-                $detectedCount = $NewData.Applications.Count
-                $Report.Add("Applications Detected : $detectedCount")
-                $Report.Add(("-" * 84))
-                $mappingSectionOk = ($detectedCount -gt 0)
-                if ($mappingSectionOk) {
-                    $Report.Add("Status : [PASS]")
-                    $Report.Add("Running Mule applications detected successfully.")
-                    foreach ($app in $NewData.Applications) {
-                        $name = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
-                        $Report.Add(("  {0,-16} {1}" -f $name, $app.RuntimeRoot))
-                    }
-                } else {
-                    $Report.Add("Status : [INFO]")
-                    $Report.Add("No running mule_ee_* applications were detected.")
+        Add-ReportSection -Report $Report -Title "1. APPLICATION DISCOVERY & RUNTIME MAPPING"
+        if ($SingleServerMode) {
+            $detectedCount = $NewData.Applications.Count
+            $Report.Add("Applications Detected : $detectedCount")
+            $Report.Add(("-" * 84))
+            $mappingSectionOk = ($detectedCount -gt 0)
+            if ($mappingSectionOk) {
+                $Report.Add("Status : [PASS]")
+                $Report.Add("Running Mule applications detected successfully.")
+                foreach ($app in $NewData.Applications) {
+                    $name = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
+                    $Report.Add(("  {0,-16} {1}" -f $name, $app.RuntimeRoot))
                 }
             } else {
-                $oldRunningCount = $OldData.Applications.Count
-                $newRunningCount = $NewData.Applications.Count
-                $Report.Add("Reference Server Running Applications : $oldRunningCount")
-                $Report.Add("Target Server Running Applications    : $newRunningCount")
-                $Report.Add("Matched Applications                  : $($matchedPairs.Count)")
-                $Report.Add("Unmatched Applications                : $unmatchedCount")
-                $Report.Add(("-" * 84))
-                $mappingSectionOk = ($matchedPairs.Count -gt 0 -and $unmatchedCount -eq 0)
-                if ($mappingSectionOk) {
-                    $Report.Add("Status : [PASS]")
-                    $Report.Add("All applications matched successfully.")
-                } else {
-                    $Report.Add("Status : [WARNING]")
-                    foreach ($pair in $PairedApps) {
-                        if ($pair.OldApp -and $pair.NewApp) {
-                            $Report.Add("[PASS] Application Key: $($pair.Key)")
-                        } elseif ($pair.OldApp) {
-                            $Report.Add("[FAIL] Missing on Target: $($pair.Key)")
-                            $RiskItems += "Application missing on Target: $($pair.Key)"
-                            $OnlyOnOld += "Application: $($pair.Key)"
-                            $RequiredMissingOnNew += "Application: $($pair.Key)"
-                        } else {
-                            $Report.Add("[INFO] Additional on Target: $($pair.Key)")
-                            $OnlyOnNew += "Application: $($pair.Key)"
-                        }
+                $Report.Add("Status : [INFO]")
+                $Report.Add("No running mule_ee_* applications were detected.")
+            }
+        } else {
+            $oldRunningCount = $OldData.Applications.Count
+            $newRunningCount = $NewData.Applications.Count
+            $Report.Add("Reference Server Running Applications : $oldRunningCount")
+            $Report.Add("Target Server Running Applications    : $newRunningCount")
+            $Report.Add("Matched Applications                  : $($matchedPairs.Count)")
+            $Report.Add("Unmatched Applications                : $unmatchedCount")
+            $Report.Add(("-" * 84))
+            $mappingSectionOk = ($matchedPairs.Count -gt 0 -and $unmatchedCount -eq 0)
+            if ($mappingSectionOk) {
+                $Report.Add("Status : [PASS]")
+                $Report.Add("All applications matched successfully.")
+            } else {
+                $Report.Add("Status : [WARNING]")
+                foreach ($pair in $PairedApps) {
+                    if ($pair.OldApp -and $pair.NewApp) {
+                        $mappingTag = if ($pair.IsManual) { "[MANUALLY VERIFIED]" } else { "[AUTO MATCHED]" }
+                        $Report.Add("[PASS] Application Pair: $($pair.OldApp.ServiceName) -> $($pair.NewApp.ServiceName) $mappingTag")
+                    } elseif ($pair.OldApp) {
+                        $Report.Add("[FAIL] Missing on Target: $($pair.Key)")
+                        $RiskItems += "Application missing on Target: $($pair.Key)"
+                        $OnlyOnOld += "Application: $($pair.Key)"
+                        $RequiredMissingOnNew += "Application: $($pair.Key)"
+                    } else {
+                        $Report.Add("[INFO] Additional on Target: $($pair.Key)")
+                        $OnlyOnNew += "Application: $($pair.Key)"
                     }
+                }
+            }
+            if ($verifiedManualPairs.Count -gt 0) {
+                $Report.Add("")
+                $Report.Add("MANUALLY VERIFIED MRT PAIRS")
+                $Report.Add("----------------------------------------")
+                foreach ($manualPair in $verifiedManualPairs) {
+                    $Report.Add(("{0,-26} -> {1,-26} [MANUALLY VERIFIED]" -f $manualPair.OldApp.ServiceName, $manualPair.NewApp.ServiceName))
+                }
+            }
+            if ($manualPairErrors.Count -gt 0) {
+                $Report.Add("")
+                $Report.Add("MANUAL PAIR ISSUES")
+                $Report.Add("----------------------------------------")
+                foreach ($pairError in $manualPairErrors) {
+                    $Report.Add("[WARNING] $pairError")
                 }
             }
         }
@@ -2184,6 +2543,7 @@ $btnRun.Add_Click({
             Duration             = $Duration
             Timestamp            = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
             MatchedPairs         = $matchedPairs
+            ManualMrtPairs       = @($verifiedManualPairs)
             OldData              = $OldData
             NewData              = $NewData
             Metrics              = $m
@@ -2411,19 +2771,25 @@ $btnExportHtml.Add_Click({
         foreach ($pair in $data.MatchedPairs) {
             $pubApp = $pair.NewApp
             $pu = Parse-WrapperConf -Content $pubApp.WrapperLines
-            $isSvc = ($pair.Key -eq "GGSVC")
+            $isSvc = ($pair.Key -match "GGSVC")
             $cardClass = if ($isSvc) { "wrap-card wrap-special" } else { "wrap-card" }
             $headerBg = if ($isSvc) { "background:#064e3b;" } else { "" }
             $headerColor = if ($isSvc) { "color:#ecfdf5;" } else { "" }
             $svcSubColor = if ($isSvc) { "color:#a7f3d0;" } else { "" }
 
             $cardIssues = @()
-            if ($isSvc -and $pu.MuleDeployApplications -ne "connect-config-service") {
-                $cardIssues += "MuleDeployApplications Missing or Misconfigured"
-            }
             if (-not $data.SingleServerMode) {
                 if ($pair.OldApp) {
                     $oldPu = Parse-WrapperConf -Content $pair.OldApp.WrapperLines
+                    if ($isSvc) {
+                        $oldDep = $oldPu.MuleDeployApplications
+                        $newDep = $pu.MuleDeployApplications
+                        $oldDepSet = ($oldDep -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($oldDep))
+                        $newDepSet = ($newDep -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($newDep))
+                        if ($oldDepSet -and (-not $newDepSet -or $oldDep -ine $newDep)) {
+                            $cardIssues += "MuleDeployApplications Mismatch: Reference ($oldDep) vs Target ($newDep)"
+                        }
+                    }
                     if ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -in @('Missing', 'Not Configured')) {
                         $cardIssues += "CPS Host Present on Reference Server but Missing on Target Server"
                     } elseif ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -ne $oldPu.CpsHost) {
@@ -2460,7 +2826,22 @@ $btnExportHtml.Add_Click({
             $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Metaspace (Init / Max)</span><span class='wrap-prop-val'>$($pu.MetaspaceSize) / $($pu.MaxMetaspaceSize)</span></div>"
             $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JMX &amp; RMI Port</span><span class='wrap-prop-val'>$($pu.JmxPort) / $($pu.RmiPort)</span></div>"
             if ($isSvc) {
-                $deploySt = if ($pu.MuleDeployApplications -eq "connect-config-service") { "<span style='color:#34d399;'>connect-config-service [PASS]</span>" } else { "<span style='color:#f87171;'>$($pu.MuleDeployApplications) [FAIL]</span>" }
+                $deploySet = ($pu.MuleDeployApplications -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.MuleDeployApplications))
+                if ($data.SingleServerMode) {
+                    $deploySt = if ($deploySet) { "<span style='color:#34d399;'>$($pu.MuleDeployApplications) [PASS]</span>" } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
+                } else {
+                    $oldDepVal = if ($pair.OldApp) { (Parse-WrapperConf -Content $pair.OldApp.WrapperLines).MuleDeployApplications } else { "Not Configured" }
+                    $oldDepSet = ($oldDepVal -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($oldDepVal))
+                    if ($oldDepSet -and $deploySet -and $oldDepVal -ieq $pu.MuleDeployApplications) {
+                        $deploySt = "<span style='color:#34d399;'>$($pu.MuleDeployApplications) [PASS]</span>"
+                    } elseif (-not $oldDepSet -and -not $deploySet) {
+                        $deploySt = "<span style='color:#34d399;'>Not Configured [PASS]</span>"
+                    } elseif (-not $oldDepSet -and $deploySet) {
+                        $deploySt = "<span style='color:#38bdf8;'>$($pu.MuleDeployApplications) [INFO]</span>"
+                    } else {
+                        $deploySt = "<span style='color:#f87171;'>$($pu.MuleDeployApplications) [FAIL]</span>"
+                    }
+                }
                 $wrapCardsHtml += "  <div class='wrap-prop-row' style='background:rgba(16,185,129,0.15);'><span class='wrap-prop-name' style='color:#34d399;font-weight:800;'>MuleDeployApplications</span><span class='wrap-prop-val'>$deploySt</span></div>"
             }
             if ($data.SingleServerMode) {
@@ -2588,26 +2969,20 @@ $btnExportHtml.Add_Click({
         }
 
         $manualResolutionBannerHtml = ""
-        if ($data.MatchedPairs.Count -gt 0 -and $data.MatchedPairs[0].IsManual) {
-            $p0 = $data.MatchedPairs[0]
-            $p0Ident = if ($p0.NewApp.RuntimeRoot) {
-                $fLeaf = Split-Path $p0.NewApp.RuntimeRoot -Leaf
-                $clean = $fLeaf -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
-                if ($clean) { $clean } else { $fLeaf }
-            } elseif ($p0.OldApp.ServiceName) {
-                $clean = $p0.OldApp.ServiceName -replace '^(JDACONNECT[-_]|JDA[-_]|MULE_EE_|MULE[-_])', ''
-                if ($clean) { $clean } else { $p0.OldApp.ServiceName }
-            } else { "N/A" }
+        $manualHtmlPairs = @($data.MatchedPairs | Where-Object { $_.IsManual })
+        if ($manualHtmlPairs.Count -gt 0) {
+            $manualPairRows = ""
+            foreach ($manualHtmlPair in $manualHtmlPairs) {
+                $oldName = [System.Net.WebUtility]::HtmlEncode([string]$manualHtmlPair.OldApp.ServiceName)
+                $newName = [System.Net.WebUtility]::HtmlEncode([string]$manualHtmlPair.NewApp.ServiceName)
+                $runtimePath = [System.Net.WebUtility]::HtmlEncode([string]$manualHtmlPair.NewApp.RuntimeRoot)
+                $manualPairRows += "<div style='margin-top:7px;padding:7px 10px;background:rgba(15,23,42,0.65);border-radius:5px;'><span style='font-family:Consolas,monospace;color:#67e8f9;'>$oldName</span> &rarr; <span style='font-family:Consolas,monospace;color:#67e8f9;'>$newName</span><span style='margin-left:10px;color:#34d399;font-weight:800;'>MANUALLY VERIFIED</span><div style='font-family:Consolas,monospace;font-size:11px;color:#94a3b8;margin-top:3px;'>$runtimePath</div></div>"
+            }
             $manualResolutionBannerHtml = @"
-      <div style="background:rgba(234,179,8,0.12);border:1px solid #eab308;border-radius:8px;padding:12px 16px;margin-bottom:16px;display:flex;align-items:center;gap:12px;">
-        <span style="font-size:20px;">&#9889;</span>
-        <div>
-          <strong style="color:#fde047;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;">Manual Runtime Resolution Applied (Identity: $p0Ident)</strong>
-          <div style="color:#e2e8f0;font-size:12px;margin-top:2px;">
-            <span style="font-family:Consolas,monospace;color:#67e8f9;">$($p0.OldApp.ServiceName)</span> &harr; <span style="font-family:Consolas,monospace;color:#67e8f9;">$($p0.DisplayName)</span>
-            &nbsp;&bull;&nbsp; Resolved Runtime: <span style="font-family:Consolas,monospace;color:#a7f3d0;">$($p0.NewApp.RuntimeRoot)</span>
-          </div>
-        </div>
+      <div style="background:rgba(234,179,8,0.12);border:1px solid #eab308;border-radius:8px;padding:12px 16px;margin-bottom:16px;">
+        <strong style="color:#fde047;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;">Manual MRT Resolution Applied</strong>
+        <div style="color:#cbd5e1;font-size:11.5px;margin-top:4px;">$($manualHtmlPairs.Count) pair(s) confirmed manually. All standard validation checks were applied.</div>
+        $manualPairRows
       </div>
 "@
         }
