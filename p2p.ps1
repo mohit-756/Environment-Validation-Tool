@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 
 $ErrorActionPreference = "Stop"
-$script:ToolVersion = "4.2.0"
+$script:ToolVersion = "5"
 $ToolVersion = $script:ToolVersion
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -170,6 +170,11 @@ $script:WritableWrapperProperties = @(
 
 $script:FixRecommendations = @()
 $script:PendingMemoryUpdates = @()
+# Dynamic post-validation actions.
+$script:DiscoveredGmsaAccounts = @()
+# gMSA execution is a mandatory two-stage process:
+# Stage 1 -> manual reboot -> Stages 3 and 4.
+$script:GmsaStageMarkerName = "P2PValidator-GmsaStage.json"
 
 function Add-WrapperTable {
     param(
@@ -772,7 +777,7 @@ $CollectorScriptBlock = {
     # ActiveMQ Listener & Service Detection
     $AmqListeningPorts = @()
     foreach($Port in @(11080,31080,51080)){
-        $listener = Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue
+        $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
         if($listener){
             $AmqListeningPorts += $Port
         }
@@ -789,6 +794,105 @@ $CollectorScriptBlock = {
             }
         }
     )
+
+    # ==========================================================
+    # CPS API FUNCTIONAL CHECK - TARGET SERVER ONLY
+    #
+    # Fixed endpoint pattern:
+    #   Protocol    = http
+    #   Host        = New/Target server
+    #   Port        = 9811
+    #   Application = ji
+    #   Label       = master
+    #
+    # Dynamic environment:
+    #   ts -> Test, dv -> Dev, pr -> Prod
+    # ==========================================================
+    $cpsApiResult = [PSCustomObject]@{
+        Url                 = ""
+        Host                = $env:COMPUTERNAME
+        Protocol            = "http"
+        Port                = 9811
+        Application         = "ji"
+        Environment         = "Unknown"
+        Label               = "master"
+        ConfigurationSource = "Target hostname mapping"
+        ResponseReceived    = $false
+        PropertyCount       = 0
+        ResponseMs          = 0
+        Status              = "WARNING"
+        Message             = ""
+    }
+
+    if ($Role -in @("New", "New Server")) {
+        $targetHost = ([string]$env:COMPUTERNAME).Trim()
+        $targetHostLower = $targetHost.ToLowerInvariant()
+        $cpsEnvironment = if ($targetHostLower.StartsWith("ts")) {
+            "Test"
+        } elseif ($targetHostLower.StartsWith("dv")) {
+            "Dev"
+        } elseif ($targetHostLower.StartsWith("pr")) {
+            "Prod"
+        } else {
+            $null
+        }
+
+        if ([string]::IsNullOrWhiteSpace($cpsEnvironment)) {
+            $cpsApiResult.Status  = "WARNING"
+            $cpsApiResult.Message = "CPS API was not tested because the Target server prefix is not ts, dv, or pr."
+        } else {
+            $cpsApiResult.Environment = $cpsEnvironment
+            $encodedEnvironment = [uri]::EscapeDataString($cpsEnvironment)
+            $cpsUrl = "http://${targetHost}:9811/cps/api/v1/application/ji/properties?environment=${encodedEnvironment}&label=master"
+            $cpsApiResult.Url = $cpsUrl
+
+            $timer = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                $response = Invoke-RestMethod -Method Get -Uri $cpsUrl -TimeoutSec 30 -ErrorAction Stop
+                $timer.Stop()
+                $cpsApiResult.ResponseMs       = [int]$timer.ElapsedMilliseconds
+                $cpsApiResult.ResponseReceived = $true
+
+                $propertyCount = 0
+                if ($null -ne $response -and $null -ne $response.properties) {
+                    if ($response.properties -is [System.Collections.IDictionary]) {
+                        $propertyCount = [int]$response.properties.Count
+                    } else {
+                        $propertyCount = @($response.properties.PSObject.Properties).Count
+                    }
+                }
+
+                $cpsApiResult.PropertyCount = [int]$propertyCount
+                if ($propertyCount -gt 0) {
+                    $cpsApiResult.Status  = "PASS"
+                    $cpsApiResult.Message = "CPS API is reachable and returned a non-empty properties object."
+                } else {
+                    $cpsApiResult.Status  = "WARNING"
+                    $cpsApiResult.Message = "CPS API responded, but the properties object was missing or empty."
+                }
+            } catch {
+                $timer.Stop()
+                $cpsApiResult.ResponseMs       = [int]$timer.ElapsedMilliseconds
+                $cpsApiResult.ResponseReceived = $false
+                $cpsApiResult.PropertyCount    = 0
+                $cpsApiResult.Status           = "WARNING"
+
+                $httpCode = $null
+                try {
+                    if ($null -ne $_.Exception.Response -and $null -ne $_.Exception.Response.StatusCode) {
+                        $httpCode = [int]$_.Exception.Response.StatusCode
+                    }
+                } catch {
+                    $httpCode = $null
+                }
+                $cpsApiResult.Message = if ($null -ne $httpCode) {
+                    "CPS API returned HTTP $httpCode. $($_.Exception.Message)"
+                } else {
+                    "CPS API was not reachable. $($_.Exception.Message)"
+                }
+            }
+        }
+    }
 
     # Server sizing metrics (collected on both Old and New servers for parity)
     $cpuCount = (
@@ -937,6 +1041,7 @@ $CollectorScriptBlock = {
         AmqFolders             = $amqFolders
         AmqListeningPorts      = $AmqListeningPorts
         AmqServices            = $amqServices
+        CpsApiResult           = $cpsApiResult
         PrefDrive              = $prefDrive
         Metrics                = $newMetrics
     }
@@ -1354,14 +1459,317 @@ $MemoryUpdateScriptBlock = {
     return $results
 }
 
+$GmsaSetupScriptBlock = {
+    param(
+        [string[]]$GmsaIdentities,
+        [string]$StageMarkerName
+    )
+
+    $results = @()
+    $remoteHost = $env:COMPUTERNAME
+    $programDataRoot = if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { "C:\ProgramData" } else { $env:ProgramData }
+    $markerFolder = Join-Path $programDataRoot "P2PValidator"
+    $markerPath = Join-Path $markerFolder $StageMarkerName
+    $currentBootTime = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+
+    # Validate all dynamically discovered identities before making any Target-server change.
+    $validIdentities = @(
+        $GmsaIdentities |
+        Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and
+            $_.EndsWith('$') -and
+            $_ -match '^[A-Za-z0-9._-]+\$$'
+        } |
+        Sort-Object -Unique
+    )
+
+    if ($validIdentities.Count -eq 0) {
+        return [PSCustomObject]@{
+            RemoteHost      = $remoteHost
+            Stage           = "NOT STARTED"
+            Identity        = ""
+            FeatureState    = "NOT RUN"
+            RestartRequired = $false
+            InstallStatus   = "NOT RUN"
+            TestResult      = $null
+            Status          = "FAILED"
+            Message         = "No valid gMSA identity was supplied."
+            MarkerPath      = $markerPath
+        }
+    }
+
+    $invalidIdentities = @($GmsaIdentities | Where-Object { $_ -notin $validIdentities })
+    if ($invalidIdentities.Count -gt 0) {
+        return [PSCustomObject]@{
+            RemoteHost      = $remoteHost
+            Stage           = "NOT STARTED"
+            Identity        = ($invalidIdentities -join ", ")
+            FeatureState    = "NOT RUN"
+            RestartRequired = $false
+            InstallStatus   = "NOT RUN"
+            TestResult      = $null
+            Status          = "FAILED"
+            Message         = "One or more discovered identities are not valid gMSA names."
+            MarkerPath      = $markerPath
+        }
+    }
+
+    $marker = $null
+    if (Test-Path -LiteralPath $markerPath) {
+        try {
+            $marker = Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            return [PSCustomObject]@{
+                RemoteHost      = $remoteHost
+                Stage           = "UNKNOWN"
+                Identity        = ($validIdentities -join ", ")
+                FeatureState    = "UNKNOWN"
+                RestartRequired = $false
+                InstallStatus   = "NOT RUN"
+                TestResult      = $null
+                Status          = "FAILED"
+                Message         = "The existing gMSA stage marker could not be read: $($_.Exception.Message)"
+                MarkerPath      = $markerPath
+            }
+        }
+    }
+
+    # =====================================================
+    # FIRST EXECUTION: PRE-CHECK & STEP 1 ONLY
+    # =====================================================
+    if ($null -eq $marker) {
+        # If ActiveDirectory module is already installed, check whether all gMSAs are already operational
+        # to avoid forcing an unnecessary manual reboot.
+        $adModuleAvailable = $null -ne (Get-Module -ListAvailable -Name ActiveDirectory -ErrorAction SilentlyContinue)
+        if ($adModuleAvailable) {
+            try {
+                Import-Module ActiveDirectory -ErrorAction Stop
+                $preCheckResults = @()
+                $allOperational = $true
+                foreach ($identity in $validIdentities) {
+                    $testOk = $false
+                    try {
+                        $testOk = ((Test-ADServiceAccount -Identity $identity -ErrorAction Stop) -eq $true)
+                    } catch {
+                        $testOk = $false
+                    }
+                    if (-not $testOk) {
+                        $allOperational = $false
+                        break
+                    }
+                    $preCheckResults += [PSCustomObject]@{
+                        RemoteHost      = $remoteHost
+                        Stage           = "ALREADY INSTALLED AND VERIFIED"
+                        Identity        = $identity
+                        FeatureState    = "ENABLED"
+                        RestartRequired = $false
+                        InstallStatus   = "INSTALLED"
+                        TestResult      = $true
+                        Status          = "PASS"
+                        Message         = "ActiveDirectory module and gMSA are already installed and verified. No reboot required."
+                        MarkerPath      = $markerPath
+                    }
+                }
+                if ($allOperational -and $preCheckResults.Count -eq $validIdentities.Count) {
+                    return $preCheckResults
+                }
+            } catch {
+                # Fall through to Stage 1 if module import or pre-check cannot complete.
+            }
+        }
+
+        try {
+            if (-not (Test-Path -LiteralPath $markerFolder)) {
+                New-Item -Path $markerFolder -ItemType Directory -Force -ErrorAction Stop | Out-Null
+            }
+
+            $featureResult = Enable-WindowsOptionalFeature -FeatureName ActiveDirectory-Powershell -Online -All -NoRestart -ErrorAction Stop
+
+            $markerData = [PSCustomObject]@{
+                TargetServer        = $remoteHost
+                Stage               = "AWAITING_REBOOT"
+                BootTimeBeforeStep1 = $currentBootTime.ToString("o")
+                Step1CompletedAt    = (Get-Date).ToString("o")
+                GmsaIdentities      = @($validIdentities)
+            }
+
+            $markerData | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $markerPath -Encoding UTF8 -Force -ErrorAction Stop
+
+            foreach ($identity in $validIdentities) {
+                $results += [PSCustomObject]@{
+                    RemoteHost      = $remoteHost
+                    Stage           = "STEP 1 COMPLETED"
+                    Identity        = $identity
+                    FeatureState    = [string]$featureResult.State
+                    RestartRequired = $true
+                    InstallStatus   = "PENDING"
+                    TestResult      = $null
+                    Status          = "REBOOT REQUIRED"
+                    Message         = "Step 1 completed. Restart the Target server manually. Steps 3 and 4 were not executed."
+                    MarkerPath      = $markerPath
+                }
+            }
+            return $results
+        } catch {
+            foreach ($identity in $validIdentities) {
+                $results += [PSCustomObject]@{
+                    RemoteHost      = $remoteHost
+                    Stage           = "STEP 1 FAILED"
+                    Identity        = $identity
+                    FeatureState    = "FAILED"
+                    RestartRequired = $false
+                    InstallStatus   = "NOT RUN"
+                    TestResult      = $null
+                    Status          = "FAILED"
+                    Message         = $_.Exception.Message
+                    MarkerPath      = $markerPath
+                }
+            }
+            return $results
+        }
+    }
+
+    # =====================================================
+    # SECOND EXECUTION: CONFIRM STEP 2
+    # =====================================================
+    if ($marker.Stage -ne "AWAITING_REBOOT") {
+        return [PSCustomObject]@{
+            RemoteHost      = $remoteHost
+            Stage           = [string]$marker.Stage
+            Identity        = ($validIdentities -join ", ")
+            FeatureState    = "UNKNOWN"
+            RestartRequired = $false
+            InstallStatus   = "NOT RUN"
+            TestResult      = $null
+            Status          = "FAILED"
+            Message         = "The gMSA stage marker contains an unexpected state."
+            MarkerPath      = $markerPath
+        }
+    }
+
+    try {
+        $bootTimeBeforeStep1 = [datetime]$marker.BootTimeBeforeStep1
+    } catch {
+        return [PSCustomObject]@{
+            RemoteHost      = $remoteHost
+            Stage           = "AWAITING_REBOOT"
+            Identity        = ($validIdentities -join ", ")
+            FeatureState    = "UNKNOWN"
+            RestartRequired = $true
+            InstallStatus   = "NOT RUN"
+            TestResult      = $null
+            Status          = "FAILED"
+            Message         = "The saved pre-Step-1 boot time is invalid."
+            MarkerPath      = $markerPath
+        }
+    }
+
+    if ($currentBootTime -le $bootTimeBeforeStep1) {
+        foreach ($identity in $validIdentities) {
+            $results += [PSCustomObject]@{
+                RemoteHost      = $remoteHost
+                Stage           = "AWAITING REBOOT"
+                Identity        = $identity
+                FeatureState    = "ENABLED"
+                RestartRequired = $true
+                InstallStatus   = "NOT RUN"
+                TestResult      = $null
+                Status          = "REBOOT NOT DETECTED"
+                Message         = "Step 1 completed, but the Target server has not restarted. Steps 3 and 4 were blocked."
+                MarkerPath      = $markerPath
+            }
+        }
+        return $results
+    }
+
+    $markerIdentities = @($marker.GmsaIdentities | Sort-Object -Unique)
+    $identityDifference = @(Compare-Object -ReferenceObject $markerIdentities -DifferenceObject $validIdentities)
+    if ($identityDifference.Count -gt 0) {
+        return [PSCustomObject]@{
+            RemoteHost      = $remoteHost
+            Stage           = "REBOOT CONFIRMED"
+            Identity        = ($validIdentities -join ", ")
+            FeatureState    = "AVAILABLE"
+            RestartRequired = $false
+            InstallStatus   = "NOT RUN"
+            TestResult      = $null
+            Status          = "FAILED"
+            Message         = "The discovered gMSA identities changed after Step 1. Run a fresh validation and restart the gMSA process."
+            MarkerPath      = $markerPath
+        }
+    }
+
+    # =====================================================
+    # STEPS 3 AND 4
+    # =====================================================
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop
+    } catch {
+        foreach ($identity in $validIdentities) {
+            $results += [PSCustomObject]@{
+                RemoteHost      = $remoteHost
+                Stage           = "REBOOT CONFIRMED"
+                Identity        = $identity
+                FeatureState    = "MODULE UNAVAILABLE"
+                RestartRequired = $false
+                InstallStatus   = "NOT RUN"
+                TestResult      = $null
+                Status          = "FAILED"
+                Message         = "ActiveDirectory module was unavailable after restart: $($_.Exception.Message)"
+                MarkerPath      = $markerPath
+            }
+        }
+        return $results
+    }
+
+    foreach ($identity in $validIdentities) {
+        try {
+            Install-ADServiceAccount -Identity $identity -ErrorAction Stop
+            $testResult = Test-ADServiceAccount -Identity $identity -ErrorAction Stop
+            $passed = ($testResult -eq $true)
+            $results += [PSCustomObject]@{
+                RemoteHost      = $remoteHost
+                Stage           = "STEPS 3 & 4 COMPLETED"
+                Identity        = $identity
+                FeatureState    = "ENABLED"
+                RestartRequired = $false
+                InstallStatus   = "INSTALLED"
+                TestResult      = $testResult
+                Status          = if ($passed) { "PASS" } else { "FAILED" }
+                Message         = if ($passed) { "Install-ADServiceAccount and Test-ADServiceAccount succeeded." } else { "Test-ADServiceAccount returned $testResult." }
+                MarkerPath      = $markerPath
+            }
+        } catch {
+            $results += [PSCustomObject]@{
+                RemoteHost      = $remoteHost
+                Stage           = "STEPS 3 & 4 FAILED"
+                Identity        = $identity
+                FeatureState    = "ENABLED"
+                RestartRequired = $false
+                InstallStatus   = "FAILED"
+                TestResult      = $null
+                Status          = "FAILED"
+                Message         = $_.Exception.Message
+                MarkerPath      = $markerPath
+            }
+        }
+    }
+
+    if (@($results | Where-Object { $_.Status -ne "PASS" }).Count -eq 0) {
+        try { Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue } catch {}
+    }
+
+    return $results
+}
+
 # ==========================================================
 # COMPACT WINFORMS UI SETUP
 # ==========================================================
 
 $form = New-Object System.Windows.Forms.Form -Property @{
     Text            = "Environment Validation Tool v$ToolVersion"
-    Size            = New-Object System.Drawing.Size(1100, 760)
-    MinimumSize     = New-Object System.Drawing.Size(960, 680)
+    Size            = New-Object System.Drawing.Size(1160, 760)
+    MinimumSize     = New-Object System.Drawing.Size(1160, 700)
     StartPosition   = "CenterScreen"
     BackColor       = [System.Drawing.Color]::FromArgb(17, 24, 39)
     ForeColor       = [System.Drawing.Color]::White
@@ -1379,9 +1787,9 @@ $lblHeader = New-Object System.Windows.Forms.Label -Property @{
 }
 
 $lblHeaderBadge = New-Object System.Windows.Forms.Label -Property @{
-    Text      = "READ VALIDATION | MEMORY UPDATE"
-    Location  = New-Object System.Drawing.Point(740, 16)
-    Size      = New-Object System.Drawing.Size(325, 22)
+    Text      = "READ VALIDATION | APPROVED TARGET ACTIONS"
+    Location  = New-Object System.Drawing.Point(715, 16)
+    Size      = New-Object System.Drawing.Size(350, 22)
     TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
     Font      = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
     ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
@@ -1393,7 +1801,7 @@ $grpInput = New-Object System.Windows.Forms.GroupBox -Property @{
     ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
     BackColor = [System.Drawing.Color]::FromArgb(24, 31, 46)
     Location  = New-Object System.Drawing.Point(16, 44)
-    Size      = New-Object System.Drawing.Size(1052, 92)
+    Size      = New-Object System.Drawing.Size(1112, 92)
     Anchor    = "Top, Left, Right"
 }
 
@@ -1438,8 +1846,10 @@ $btnSwapServers.Add_Click({
     $txtOld.Text = $txtNew.Text
     $txtNew.Text = $tmp
     $script:PendingMemoryUpdates = @()
+    $script:DiscoveredGmsaAccounts = @()
     $script:LastReportData = $null
     $btnApplyMemoryUpdates.Enabled = $false
+    $btnConfigureGmsa.Enabled = $false
     $statusPill.Text = "[ READY ]"
     $statusPill.ForeColor = [System.Drawing.Color]::LightGray
     $statusText.Text = "Server values swapped. Run Read / Validate again."
@@ -1491,7 +1901,7 @@ $grpOutput = New-Object System.Windows.Forms.GroupBox -Property @{
     ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
     BackColor = [System.Drawing.Color]::FromArgb(24, 31, 46)
     Location  = New-Object System.Drawing.Point(16, 144)
-    Size      = New-Object System.Drawing.Size(1052, 496)
+    Size      = New-Object System.Drawing.Size(1112, 488)
     Anchor    = "Top, Bottom, Left, Right"
 }
 
@@ -1561,7 +1971,8 @@ $cmbJumpSection = New-Object System.Windows.Forms.ComboBox -Property @{
     "8. ENVIRONMENT DIFFERENCES",
     "9. FINDINGS",
     "10. FINAL VALIDATION",
-    "MEMORY UPDATE EXECUTION"
+    "MEMORY UPDATE EXECUTION",
+    "GMSA CONFIGURATION EXECUTION"
 ))
 $cmbJumpSection.SelectedIndex = 0
 $grpOutput.Controls.Add($cmbJumpSection)
@@ -1582,7 +1993,7 @@ $grpOutput.Controls.Add($btnCopyReport)
 
 $output = New-Object System.Windows.Forms.RichTextBox -Property @{
     Location    = New-Object System.Drawing.Point(12, 48)
-    Size        = New-Object System.Drawing.Size(1028, 436)
+    Size        = New-Object System.Drawing.Size(1088, 428)
     BackColor   = [System.Drawing.Color]::FromArgb(9, 13, 22)
     ForeColor   = [System.Drawing.Color]::FromArgb(203, 213, 225)
     Font        = New-Object System.Drawing.Font("Consolas", 10)
@@ -1680,10 +2091,16 @@ function Format-ReportRichText {
     }
 }
 
-function New-ActionBtn ($Text, $X, $Width, $Color) {
+function New-ActionBtn {
+    param(
+        [string]$Text,
+        [int]$X,
+        [int]$Width,
+        [System.Drawing.Color]$Color
+    )
     $btn = New-Object System.Windows.Forms.Button -Property @{
         Text      = $Text
-        Location  = New-Object System.Drawing.Point($X, 650)
+        Location  = New-Object System.Drawing.Point($X, 642)
         Size      = New-Object System.Drawing.Size($Width, 34)
         BackColor = $Color
         ForeColor = [System.Drawing.Color]::White
@@ -1697,8 +2114,9 @@ function New-ActionBtn ($Text, $X, $Width, $Color) {
     return $btn
 }
 
-$btnRun                = New-ActionBtn "Read / Validate" 16 150 ([System.Drawing.Color]::FromArgb(22, 163, 74))
-$btnApplyMemoryUpdates = New-ActionBtn "Apply Memory Updates" 176 185 ([System.Drawing.Color]::FromArgb(55, 65, 81))
+# Single evenly spread action row
+$btnRun                = New-ActionBtn "Read / Validate" 16 145 ([System.Drawing.Color]::FromArgb(22, 163, 74))
+$btnApplyMemoryUpdates = New-ActionBtn "Apply Memory Updates" 170 175 ([System.Drawing.Color]::FromArgb(55, 65, 81))
 $btnApplyMemoryUpdates.Add_EnabledChanged({
     if ($btnApplyMemoryUpdates.Enabled) {
         $btnApplyMemoryUpdates.BackColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
@@ -1710,10 +2128,24 @@ $btnApplyMemoryUpdates.Add_EnabledChanged({
 })
 $btnApplyMemoryUpdates.Enabled = $false
 $btnApplyMemoryUpdates.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$btnExportHtml         = New-ActionBtn "Export HTML" 371 130 ([System.Drawing.Color]::FromArgb(37, 99, 235))
-$btnExportTxt          = New-ActionBtn "Export TXT" 511 120 ([System.Drawing.Color]::FromArgb(30, 64, 175))
-$btnCopySummary        = New-ActionBtn "Copy Summary" 641 135 ([System.Drawing.Color]::FromArgb(79, 70, 229))
-$btnClear              = New-ActionBtn "Clear" 786 110 ([System.Drawing.Color]::FromArgb(71, 85, 105))
+
+$btnConfigureGmsa = New-ActionBtn "Configure gMSA" 354 145 ([System.Drawing.Color]::FromArgb(55, 65, 81))
+$btnConfigureGmsa.Add_EnabledChanged({
+    if ($btnConfigureGmsa.Enabled) {
+        $btnConfigureGmsa.BackColor = [System.Drawing.Color]::FromArgb(126, 34, 206)
+        $btnConfigureGmsa.ForeColor = [System.Drawing.Color]::White
+    } else {
+        $btnConfigureGmsa.BackColor = [System.Drawing.Color]::FromArgb(55, 65, 81)
+        $btnConfigureGmsa.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
+    }
+})
+$btnConfigureGmsa.Enabled = $false
+$btnConfigureGmsa.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
+
+$btnExportHtml         = New-ActionBtn "Export HTML" 508 120 ([System.Drawing.Color]::FromArgb(37, 99, 235))
+$btnExportTxt          = New-ActionBtn "Export TXT" 637 110 ([System.Drawing.Color]::FromArgb(30, 64, 175))
+$btnCopySummary        = New-ActionBtn "Copy Summary" 756 125 ([System.Drawing.Color]::FromArgb(79, 70, 229))
+$btnClear              = New-ActionBtn "Clear" 890 90 ([System.Drawing.Color]::FromArgb(71, 85, 105))
 $form.AcceptButton = $btnRun
 
 $statusBar = New-Object System.Windows.Forms.StatusStrip -Property @{
@@ -1972,7 +2404,9 @@ $btnManageManualPairs.Add_Click({
         Refresh-ManualPairGrid
         Refresh-AvailableMrtOptions
         $script:PendingMemoryUpdates = @()
+        $script:DiscoveredGmsaAccounts = @()
         $btnApplyMemoryUpdates.Enabled = $false
+        $btnConfigureGmsa.Enabled = $false
         $script:LastReportData = $null
         $cmbPairOld.Focus()
     })
@@ -1994,7 +2428,9 @@ $btnManageManualPairs.Add_Click({
             Refresh-ManualPairGrid
             Refresh-AvailableMrtOptions
             $script:PendingMemoryUpdates = @()
+            $script:DiscoveredGmsaAccounts = @()
             $btnApplyMemoryUpdates.Enabled = $false
+            $btnConfigureGmsa.Enabled = $false
             $script:LastReportData = $null
         }
     })
@@ -2046,7 +2482,10 @@ $clearManualPairsForServerChange = {
         $lblManualStatus.Text = "Manual pairs cleared because the server selection changed."
     }
     $script:PendingMemoryUpdates = @()
+    $script:DiscoveredGmsaAccounts = @()
+    $script:LastReportData = $null
     $btnApplyMemoryUpdates.Enabled = $false
+    $btnConfigureGmsa.Enabled = $false
 }
 $txtOld.Add_TextChanged($clearManualPairsForServerChange)
 $txtNew.Add_TextChanged($clearManualPairsForServerChange)
@@ -2062,8 +2501,10 @@ $btnClear.Add_Click({
     $txtNew.Clear()
     $script:ManualMrtPairs.Clear()
     $script:PendingMemoryUpdates = @()
+    $script:DiscoveredGmsaAccounts = @()
     $script:LastReportData = $null
     $btnApplyMemoryUpdates.Enabled = $false
+    $btnConfigureGmsa.Enabled = $false
     $lblManualPairCount.Text = "0 added"
     $lblManualPairCount.ForeColor = [System.Drawing.Color]::LightGray
     $lblManualStatus.Text = "Optional. Add pairs only when automatic matching does not find the relationship."
@@ -2133,6 +2574,8 @@ $btnRun.Add_Click({
     $script:PendingMemoryUpdates = @()
     $btnApplyMemoryUpdates.Enabled = $false
     $script:LastReportData = $null
+    $script:DiscoveredGmsaAccounts = @()
+    $btnConfigureGmsa.Enabled = $false
     $OldServer = $txtOld.Text.Trim()
     $NewServer = $txtNew.Text.Trim()
 
@@ -2464,7 +2907,7 @@ $btnRun.Add_Click({
         # REPORT BUILDING
         # ==========================================================
         $Report.Add("====================================================================================")
-        $Report.Add(("ENVIRONMENT VALIDATION REPORT v{0,-21} [MODE: READ VALIDATION / APPROVED MEMORY UPDATE]" -f $ToolVersion))
+        $Report.Add(("ENVIRONMENT VALIDATION REPORT v{0,-21} [MODE: READ VALIDATION / APPROVED TARGET ACTIONS]" -f $ToolVersion))
         $Report.Add("====================================================================================")
         $Report.Add(("Customer   : {0}" -f $txtCustomer.Text))
         $Report.Add(("Evidence ID: {0}" -f $EvidenceID))
@@ -2555,6 +2998,66 @@ $btnRun.Add_Click({
             }
         }
 
+        # Dynamic gMSA discovery from Reference MRTs (two-server) or selected server MRTs (single-server).
+        $gmsaSourceItems = if ($SingleServerMode) {
+            @(
+                $NewData.Applications |
+                ForEach-Object {
+                    $appKey = Get-NormalizedAppKey -ServiceName $_.ServiceName -RuntimeRoot $_.RuntimeRoot
+                    [PSCustomObject]@{
+                        StartName        = [string]$_.StartName
+                        Application      = [string]$appKey
+                        ReferenceService = ""
+                        TargetService    = [string]$_.ServiceName
+                    }
+                }
+            )
+        } else {
+            @(
+                $matchedPairs |
+                Where-Object { $null -ne $_.OldApp } |
+                ForEach-Object {
+                    [PSCustomObject]@{
+                        StartName        = [string]$_.OldApp.StartName
+                        Application      = [string]$_.Key
+                        ReferenceService = [string]$_.OldApp.ServiceName
+                        TargetService    = if ($_.NewApp) { [string]$_.NewApp.ServiceName } else { "" }
+                    }
+                }
+            )
+        }
+
+        $script:DiscoveredGmsaAccounts = @(
+            $gmsaSourceItems |
+            Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$_.StartName) -and
+                ([string]$_.StartName).Trim().EndsWith('$')
+            } |
+            ForEach-Object {
+                $fullAccount = ([string]$_.StartName).Trim()
+                $identity = if ($fullAccount.Contains('\')) { ($fullAccount -split '\\')[-1] } else { $fullAccount }
+                if ($identity -notmatch '^[A-Za-z0-9._-]+\$$') { return }
+                [PSCustomObject]@{
+                    DisplayAccount   = $fullAccount
+                    Identity         = $identity
+                    Mrt              = [string]$_.Application
+                    ReferenceService = [string]$_.ReferenceService
+                    TargetService    = [string]$_.TargetService
+                }
+            } |
+            Group-Object Identity |
+            ForEach-Object {
+                $first = $_.Group | Select-Object -First 1
+                [PSCustomObject]@{
+                    DisplayAccount    = [string]$first.DisplayAccount
+                    Identity          = [string]$first.Identity
+                    Mrts              = @($_.Group.Mrt | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+                    ReferenceServices = @($_.Group.ReferenceService | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+                    TargetServices    = @($_.Group.TargetService | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+                }
+            }
+        )
+
         # MRT RUNTIME INVENTORY
         Add-ReportSection -Report $Report -Title "MRT RUNTIME INVENTORY"
         $mrtVersions = @()
@@ -2631,6 +3134,24 @@ $btnRun.Add_Click({
             }
         }
         $Report.Add("Assessment: Review Target account against approved service identity.")
+
+        $Report.Add("")
+        $Report.Add("GMSA DISCOVERY")
+        $Report.Add("----------------------------------------")
+        if ($script:DiscoveredGmsaAccounts.Count -eq 0) {
+            $Report.Add("[INFO] Missing gMSA - no MRT account ending in `$ was found.")
+        } else {
+            $discoveredMrtNames = @(
+                $script:DiscoveredGmsaAccounts |
+                ForEach-Object { @($_.Mrts) } |
+                ForEach-Object { $_ } |
+                Sort-Object -Unique
+            )
+            $sourceDesc = if ($SingleServerMode) { "selected server MRT services" } else { "matched Reference MRT services" }
+            $Report.Add("[PASS] gMSA discovered dynamically from $sourceDesc.")
+            $Report.Add("  Unique Accounts : " + $script:DiscoveredGmsaAccounts.Count)
+            $Report.Add("  MRTs            : " + ($discoveredMrtNames -join ", "))
+        }
 
         # 3. DIRECTORY, JCONN & TEMP STRUCTURE
         $directoryTitle = if ($SingleServerMode) {
@@ -2988,19 +3509,21 @@ $btnRun.Add_Click({
             $Report.Add("[PASS] No duplicate JMX or RMI ports detected")
         }
 
-        # CPS PING REACHABILITY
-        Add-ReportSection -Report $Report -Title "CPS PING REACHABILITY"
-        $cpsConfiguredApps = @($NewData.Applications | Where-Object {
-            $_.CpsHostReachable -and $_.CpsHostReachable -ne "Not Configured"
-        })
-        if ($cpsConfiguredApps.Count -eq 0) {
-            $Report.Add("[INFO] CPS host is not configured in any Target runtime. Ping test is not applicable.")
+        # CPS API FUNCTIONAL VALIDATION
+        Add-ReportSection -Report $Report -Title "CPS API FUNCTIONAL VALIDATION"
+        $cpsApi = $NewData.CpsApiResult
+        if ($null -eq $cpsApi) {
+            $Report.Add("Status           : [WARNING]")
+            $Report.Add("Message          : CPS API result was not collected.")
         } else {
-            foreach ($app in $cpsConfiguredApps) {
-                $name = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
-                $stat = if ($app.CpsHostReachable -eq 'Reachable') { '[PASS]' } else { '[INFO]' }
-                $Report.Add(("{0,-20} {1,-20} {2}" -f $name, $app.CpsHostReachable, $stat))
-            }
+            $Report.Add("Execution Server : $NewServer")
+            $Report.Add("Environment      : $($cpsApi.Environment)")
+            $Report.Add("Request URL      : " + $(if ([string]::IsNullOrWhiteSpace([string]$cpsApi.Url)) { "Not Built" } else { $cpsApi.Url }))
+            $Report.Add("Response Received: " + $(if ($cpsApi.ResponseReceived) { "YES" } else { "NO" }))
+            $Report.Add("Properties       : $($cpsApi.PropertyCount)")
+            $Report.Add("Response Time    : $($cpsApi.ResponseMs) ms")
+            $Report.Add("Message          : $($cpsApi.Message)")
+            $Report.Add("Status           : [$($cpsApi.Status)]")
         }
 
         # 5. DYNAMIC WRAPPER CONFIGURATION TABLES
@@ -3180,6 +3703,8 @@ $btnRun.Add_Click({
         if (-not $amqOk) { [void]$sectionWarnings.Add('ActiveMQ') }
         if ($resStat -match 'WARNING') { [void]$sectionWarnings.Add('Resources') }
         if (@($m.ServiceRestartInfo | Where-Object { $_.StartCount -ge 3 }).Count -gt 0) { [void]$sectionWarnings.Add('Service Start Activity') }
+        $cpsApiWarning = ($null -eq $NewData.CpsApiResult -or $NewData.CpsApiResult.Status -ne "PASS")
+        if ($cpsApiWarning) { [void]$sectionWarnings.Add('CPS API') }
 
         $FailCount = $sectionFailures.Count
         $warningCount = $sectionWarnings.Count
@@ -3267,6 +3792,7 @@ $btnRun.Add_Click({
         $Report.Add(("{0,-28}: {1}" -f "Folders & Temp", $(if ($folderSectionOk) {'PASS'} else {'FAIL'})))
         $Report.Add(("{0,-28}: {1}" -f "Environment & Java", $(if ($resStat -match 'PASS' -and $amqOk) {'PASS'} else {'WARNING'})))
         $Report.Add(("{0,-28}: {1}" -f $(if ($SingleServerMode) {'Wrapper Inventory'} else {'Wrapper Comparison'}), $(if ($wrapperSectionOk) {'PASS'} else {'FAIL'})))
+        $Report.Add(("{0,-28}: {1}" -f "CPS API", $(if ($null -ne $NewData.CpsApiResult -and $NewData.CpsApiResult.Status -eq "PASS") { "PASS" } else { "WARNING" })))
         $Report.Add(("{0,-28}: {1}" -f "Operational Findings", $(if ($totalCritical -gt 0) {'INFO'} else {'PASS'})))
         $Report.Add("")
         $Report.Add("Decision")
@@ -3387,14 +3913,33 @@ $btnRun.Add_Click({
             WrapperOk            = $wrapperSectionOk
             WrapperPassCount     = $wrapPassCount
             WrapperTotalCount    = $matchedPairs.Count
-            AmqUrls              = $AmqUrls
-            FullReportText       = $output.Text
+            AmqUrls                  = $AmqUrls
+            CpsApiResult             = $NewData.CpsApiResult
+            FullReportText           = $output.Text
+            DiscoveredGmsaAccounts   = @($script:DiscoveredGmsaAccounts)
         }
 
-        $btnApplyMemoryUpdates.Enabled = (-not $SingleServerMode -and $script:PendingMemoryUpdates.Count -gt 0)
-        if ($script:PendingMemoryUpdates.Count -gt 0) {
-            $statusText.Text = "$($script:PendingMemoryUpdates.Count) eligible memory difference(s) found. Review and use Apply Memory Updates if authorized."
-        }
+        $eligibleMemoryUpdates = @(
+            $script:PendingMemoryUpdates |
+            Where-Object {
+                $_.UpdateEligible -eq $true -and
+                $_.Property -in @("InitMemory", "MaxMemory", "MetaspaceSize", "MaxMetaspaceSize")
+            }
+        )
+        $validGmsaAccounts = @(
+            $script:DiscoveredGmsaAccounts |
+            Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$_.Identity) -and
+                ([string]$_.Identity).EndsWith('$')
+            }
+        )
+
+        $btnApplyMemoryUpdates.Enabled = (-not $SingleServerMode -and $eligibleMemoryUpdates.Count -gt 0)
+        $btnConfigureGmsa.Enabled      = ($validGmsaAccounts.Count -gt 0)
+
+        $memoryText = if ($btnApplyMemoryUpdates.Enabled) { "$($eligibleMemoryUpdates.Count) eligible" } else { "Unavailable" }
+        $gmsaText   = if ($btnConfigureGmsa.Enabled) { "Ready" } else { "Missing" }
+        $statusText.Text = "Memory: $memoryText | gMSA: $gmsaText"
     } catch {
         $output.Text = @"
 VALIDATION FAILED
@@ -3602,14 +4147,188 @@ $btnApplyMemoryUpdates.Add_Click({
     } finally {
         # Always invalidate collected data after any write attempt.
         $script:PendingMemoryUpdates = @()
+        $script:DiscoveredGmsaAccounts = @()
         $script:LastReportData = $null
         $btnApplyMemoryUpdates.Enabled = $false
+        $btnConfigureGmsa.Enabled = $false
         $btnRun.Enabled = $true
         $btnExportHtml.Enabled = $true
         $btnExportTxt.Enabled = $true
         $btnCopySummary.Enabled = $true
         $btnClear.Enabled = $true
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
+    }
+})
+
+$btnConfigureGmsa.Add_Click({
+    if ($null -eq $script:LastReportData) {
+        [System.Windows.Forms.MessageBox]::Show("Run Read / Validate first.", "Validation Required") | Out-Null
+        return
+    }
+    $targetServer = [string]$script:LastReportData.NewServer
+    $currentSelectedServer = if ($script:LastReportData.SingleServerMode) {
+        if (-not [string]::IsNullOrWhiteSpace($txtNew.Text)) { $txtNew.Text.Trim() } else { $txtOld.Text.Trim() }
+    } else {
+        $txtNew.Text.Trim()
+    }
+    if ($currentSelectedServer -ine $targetServer) {
+        [System.Windows.Forms.MessageBox]::Show("The selected server changed after validation. Run Read / Validate again.", "Fresh Validation Required") | Out-Null
+        $btnConfigureGmsa.Enabled = $false
+        return
+    }
+
+    $gmsaItems = @($script:LastReportData.DiscoveredGmsaAccounts)
+    $identities = @(
+        $gmsaItems |
+        Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$_.Identity) -and
+            ([string]$_.Identity).EndsWith('$')
+        } |
+        Select-Object -ExpandProperty Identity -Unique
+    )
+    if ($identities.Count -eq 0) {
+        $btnConfigureGmsa.Enabled = $false
+        [System.Windows.Forms.MessageBox]::Show(
+            "Missing gMSA.`n`nNo MRT service account ending in `$ was found.",
+            "Configure gMSA Unavailable",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information
+        ) | Out-Null
+        return
+    }
+
+    $gmsaMrtCount = @(
+        $gmsaItems |
+        ForEach-Object { @($_.Mrts) } |
+        ForEach-Object { $_ } |
+        Sort-Object -Unique
+    ).Count
+
+    $modeLine = if ($script:LastReportData.SingleServerMode) {
+        "Mode             : Single-server gMSA configuration"
+    } else {
+        "Reference Server : Read only"
+    }
+    $scopeLine = if ($script:LastReportData.SingleServerMode) {
+        "This action runs only on the selected server."
+    } else {
+        "This action runs only on the New/Target server."
+    }
+
+    $permissionText = @(
+        "PERMISSION REQUIRED",
+        "",
+        "Execution Server : $targetServer",
+        $modeLine,
+        "",
+        "gMSA Discovery   : Completed",
+        "Unique gMSA Count: $($identities.Count)",
+        "Matched MRTs     : $gmsaMrtCount",
+        "",
+        $scopeLine,
+        "",
+        "FIRST EXECUTION",
+        "1. Check whether gMSA is already installed & verified (if AD module is present).",
+        "2. Otherwise enable ActiveDirectory-PowerShell and require a manual server restart.",
+        "",
+        "AFTER THE MANUAL RESTART",
+        "3. Run Configure gMSA again.",
+        "4. Confirm that the server restarted.",
+        "5. Install the dynamically discovered gMSA.",
+        "6. Run Test-ADServiceAccount.",
+        "",
+        "The tool will NOT:",
+        "- Display or hard-code the gMSA identity in this confirmation.",
+        "- Change Mule service Log On As accounts.",
+        "- Restart Mule services.",
+        "- Restart the server automatically.",
+        "- Run gMSA commands on any Reference server.",
+        "",
+        "Do you want to run the current gMSA stage?"
+    ) -join [Environment]::NewLine
+
+    $permission = [System.Windows.Forms.MessageBox]::Show(
+        $permissionText,
+        "Confirm gMSA Configuration",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Warning
+    )
+    if ($permission -ne [System.Windows.Forms.DialogResult]::Yes) {
+        $statusText.Text = "gMSA configuration cancelled."
+        return
+    }
+
+    try {
+        $btnConfigureGmsa.Enabled = $false
+        $btnRun.Enabled = $false
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $statusPill.Text = "[ CONFIGURING GMSA ]"
+        $statusPill.ForeColor = [System.Drawing.Color]::Orange
+        $statusText.Text = "Running the current approved gMSA stage on New Server $targetServer..."
+        $form.Refresh()
+
+        $gmsaResults = @(
+            Invoke-Command -ComputerName $targetServer -ScriptBlock $GmsaSetupScriptBlock -ArgumentList (,$identities), $script:GmsaStageMarkerName -ErrorAction Stop
+        )
+
+        $execution = New-Object 'System.Collections.Generic.List[string]'
+        $execution.Add("")
+        $execution.Add("GMSA CONFIGURATION EXECUTION")
+        $execution.Add(("-" * 84))
+        $execution.Add("Execution Server : $targetServer")
+        $execution.Add("Reference Modified : No")
+        $execution.Add("MRT Accounts Changed : 0")
+        $execution.Add("Services Restarted : 0")
+        $execution.Add("Server Rebooted : No")
+        foreach ($result in $gmsaResults) {
+            $execution.Add("")
+            $execution.Add("[$($result.Status)] $($result.Identity)")
+            $execution.Add("Stage            : $($result.Stage)")
+            $execution.Add("Remote Host      : $($result.RemoteHost)")
+            $execution.Add("Feature State    : $($result.FeatureState)")
+            $execution.Add("Restart Required : $($result.RestartRequired)")
+            $execution.Add("Install Status   : $($result.InstallStatus)")
+            $execution.Add("Test Result      : $($result.TestResult)")
+            $execution.Add("Message          : $($result.Message)")
+        }
+
+        $output.AppendText([Environment]::NewLine + ($execution -join [Environment]::NewLine))
+        if (Get-Command Format-ReportRichText -ErrorAction SilentlyContinue) {
+            Format-ReportRichText -Box $output
+        }
+
+        $rebootNeeded = @($gmsaResults | Where-Object { $_.Status -in @("REBOOT REQUIRED", "REBOOT NOT DETECTED") }).Count -gt 0
+        $failed = @($gmsaResults | Where-Object { $_.Status -eq "FAILED" }).Count -gt 0
+        if ($rebootNeeded) {
+            $statusPill.Text = "[ REBOOT REQUIRED ]"
+            $statusPill.ForeColor = [System.Drawing.Color]::Gold
+            $statusText.Text = "Restart the New server manually. After it returns, run Read / Validate and Configure gMSA again."
+        } elseif ($failed) {
+            $statusPill.Text = "[ GMSA FAILED ]"
+            $statusPill.ForeColor = [System.Drawing.Color]::Red
+            $statusText.Text = "One or more gMSA operations failed. Review the execution output."
+        } else {
+            $statusPill.Text = "[ GMSA COMPLETED ]"
+            $statusPill.ForeColor = [System.Drawing.Color]::LightGreen
+            $statusText.Text = "The discovered gMSA identities were installed and verified on the New server."
+        }
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show(
+            "gMSA operation failed:`n`n$($_.Exception.Message)",
+            "gMSA Failed",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+        $statusPill.Text = "[ GMSA FAILED ]"
+        $statusPill.ForeColor = [System.Drawing.Color]::Red
+        $statusText.Text = "gMSA operation failed."
+    } finally {
+        $btnRun.Enabled = $true
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        $script:LastReportData = $null
+        $script:DiscoveredGmsaAccounts = @()
+        $btnConfigureGmsa.Enabled = $false
+        $btnApplyMemoryUpdates.Enabled = $false
     }
 })
 
@@ -3695,18 +4414,29 @@ $btnExportHtml.Add_Click({
         $amqRowsHtml = ""
         if ($data.NewData.AmqFolders.Count -gt 0) {
             $listeningSet = @($data.NewData.AmqListeningPorts)
-            foreach ($u in $data.AmqUrls) {
-                $port = if ($u -match ':(\d+)/') { [int]$matches[1] } else { 0 }
+            foreach ($url in $data.AmqUrls) {
+                $port = if ($url -match ':(\d+)/') { [int]$matches[1] } else { 0 }
                 $isListening = ($listeningSet -contains $port)
-                $portLabel = if ($port -gt 0) { "PORT $port" } else { "UNKNOWN PORT" }
                 if ($isListening) {
-                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row listening'><span class='amq-env ae-qa'>PORT $port</span><span class='amq-url-text' title='$u'>$u</span><span class='amq-status-tag'><span class='live-dot'></span> LISTENING</span></a>"
+                    $amqRowsHtml += @"
+<a href="$url" target="_blank" class="amq-row listening">
+  <span class="amq-env ae-qa">ACTIVE PORT $port</span>
+  <span class="amq-url-text" title="$url">$url</span>
+  <span class="amq-status-tag"><span class="live-dot"></span> LISTENING</span>
+</a>
+"@
                 } else {
-                    $amqRowsHtml += "<div class='amq-row amq-disabled'><span class='amq-env ae-dev'>$portLabel</span><span class='amq-url-text'>Not Listening</span></div>"
+                    $amqRowsHtml += @"
+<div class="amq-row amq-disabled">
+  <span class="amq-env ae-dev">PORT $port</span>
+  <span class="amq-url-text">Not Listening</span>
+  <span class="amq-status-tag" style="color:#fbbf24;">UNAVAILABLE</span>
+</div>
+"@
                 }
             }
         } else {
-            $amqRowsHtml = "<div style='color:#9ca3af;font-size:12px;padding:8px 0;'>ActiveMQ is not installed on New Server.</div>"
+            $amqRowsHtml = '<div style="color:#9ca3af;font-size:12px;padding:8px 0;">ActiveMQ was not detected on the Target server.</div>'
         }
 
         # Services Rows
@@ -4801,12 +5531,13 @@ $btnExportHtml.Add_Click({
   }
   .amq-row:hover { background: var(--bg-card-hover); border-color: var(--emerald-main); }
   .amq-row.amq-disabled {
-    opacity: 0.55;
+    opacity: 0.72;
     cursor: default;
+    border-color: #374151;
   }
   .amq-row.amq-disabled:hover {
     background: var(--bg-subtle);
-    border-color: var(--border-color);
+    border-color: #374151;
   }
   .amq-row.listening {
     background: var(--heat-pass-bg);
@@ -5104,7 +5835,7 @@ $btnExportHtml.Add_Click({
         <div class="hero-meta">
           <span><strong>Generated:</strong> $($data.Timestamp)</span>
           <span><strong>Duration:</strong> $($data.Duration)s</span>
-          <span><strong>Mode:</strong> Read Validation / Approved Memory Update</span>
+          <span><strong>Mode:</strong> Read Validation / Approved Target Actions</span>
           <button class="hero-action-btn" type="button" onclick="window.print()">Print / PDF</button>
           <button class="hero-action-btn" type="button" onclick="copyExecSummary()">Copy Summary</button>
         </div>
@@ -5363,7 +6094,7 @@ $btnExportHtml.Add_Click({
     </div>
 
     <div class="footer">
-      Environment Validation Tool v$ToolVersion &bull; JDA Connect Validation Framework &bull; Validation is read-only. Memory updates require explicit approval. No services are restarted.
+      Environment Validation Tool v$ToolVersion &bull; JDA Connect Validation Framework &bull; Read / Validate is read-only. Approved Target actions require explicit permission. No services are restarted.
     </div>
 
   </div><!-- .container -->
