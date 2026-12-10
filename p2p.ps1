@@ -1,11 +1,12 @@
 ﻿#requires -Version 5.1
 
 $ErrorActionPreference = "Stop"
+$script:ToolVersion = "4.2.0"
+$ToolVersion = $script:ToolVersion
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$ToolVersion = "4.1"
 $RecentWindowHours = 24
 
 # ==========================================================
@@ -90,7 +91,7 @@ function Parse-WrapperConf {
         if ($line -match '^wrapper\.logfile\s*=\s*(.+)$') {
             $result.WrapperLogFile = $matches[1].Trim()
         }
-        if ($line -match '^mule\.honour\.reserved\.properties\s*=\s*(.+)$') {
+        if ($line -match '(?:-D|^)mule\.honour\.reserved\.properties\s*=\s*(.+)$') {
             $result.HonourReservedProperties = $matches[1].Trim()
         }
 
@@ -343,6 +344,8 @@ function Add-WrapperTable {
                     CurrentTargetValue   = [string]$v2
                     TargetWrapperPath    = $WrapperPath
                     UpdateEligible       = $true
+                    ValidatedTargetHost  = ""
+                    ValidationTimestamp  = Get-Date
                 }
             }
         }
@@ -390,11 +393,18 @@ function Add-WrapperTable {
         }
     }
 
+    $jmxListeningText = if ($NewParsed.JmxRemote -in @("Missing", "Not Configured")) {
+        "N/A - JMX Missing"
+    } elseif ($NewJmxListening) {
+        "Listening"
+    } else {
+        "Not Listening"
+    }
     $jmxListenStat = if ($NewJmxListening) { "[PASS]" } else { "[WARNING]" }
     if ($SingleServerMode) {
-        $Report.Add(("{0,-28} {1,-24} {2}" -f "JmxListening", $(if ($NewJmxListening) { "Listening" } else { "Not Listening" }), $jmxListenStat))
+        $Report.Add(("{0,-28} {1,-24} {2}" -f "JmxListening", $jmxListeningText, $jmxListenStat))
     } else {
-        $Report.Add(("{0,-22} {1,-14} {2,-14} {3}" -f "JmxListening", "-", $(if ($NewJmxListening) { "Listening" } else { "Not Listening" }), $jmxListenStat))
+        $Report.Add(("{0,-22} {1,-14} {2,-18} {3}" -f "JmxListening", "-", $jmxListeningText, $jmxListenStat))
     }
 
     return $allPassed
@@ -932,12 +942,180 @@ $CollectorScriptBlock = {
     }
 }
 
+function Get-MemoryPropertyDefinition {
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet("InitMemory", "MaxMemory", "MetaspaceSize", "MaxMetaspaceSize")]
+        [string]$Property
+    )
+    switch ($Property) {
+        "InitMemory" {
+            return [PSCustomObject]@{
+                Pattern       = '^\s*wrapper\.java\.initmemory\s*=\s*(.+)$'
+                PrefixPattern = '^(\s*wrapper\.java\.initmemory\s*=\s*).*$'
+                ValueGroup    = 1
+            }
+        }
+        "MaxMemory" {
+            return [PSCustomObject]@{
+                Pattern       = '^\s*wrapper\.java\.maxmemory\s*=\s*(.+)$'
+                PrefixPattern = '^(\s*wrapper\.java\.maxmemory\s*=\s*).*$'
+                ValueGroup    = 1
+            }
+        }
+        "MetaspaceSize" {
+            return [PSCustomObject]@{
+                Pattern       = '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=\s*(.+)$'
+                PrefixPattern = '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=\s*).*$'
+                ValueGroup    = 1
+            }
+        }
+        "MaxMetaspaceSize" {
+            return [PSCustomObject]@{
+                Pattern       = '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=\s*(.+)$'
+                PrefixPattern = '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=\s*).*$'
+                ValueGroup    = 1
+            }
+        }
+    }
+}
+
+function Get-ActivePropertyMatches {
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Lines,
+        [Parameter(Mandatory)]
+        [string]$Pattern
+    )
+    $matchesFound = @()
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $line = [string]$Lines[$i]
+        $trimmed = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith("#")) {
+            continue
+        }
+        if ($line -match $Pattern) {
+            $matchesFound += [PSCustomObject]@{
+                Index = $i
+                Line  = $line
+                Value = $matches[1].Trim()
+            }
+        }
+    }
+    return @($matchesFound)
+}
+
+function Get-DuplicateAdditionalIndexes {
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Lines
+    )
+    $entries = @()
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $line = [string]$Lines[$i]
+        $trimmed = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith("#")) {
+            continue
+        }
+        if ($line -match '^\s*wrapper\.java\.additional\.(\d+)\s*=') {
+            $entries += [PSCustomObject]@{
+                IndexNumber = [int]$matches[1]
+                LineNumber  = $i + 1
+                Line        = $line
+            }
+        }
+    }
+    return @($entries | Group-Object IndexNumber | Where-Object { $_.Count -gt 1 })
+}
+
 $MemoryUpdateScriptBlock = {
     param([object[]]$Updates)
 
     $allowedProperties = @("InitMemory", "MaxMemory", "MetaspaceSize", "MaxMetaspaceSize")
-    $results = @()
 
+    function Get-Definition {
+        param([string]$Property)
+        switch ($Property) {
+            "InitMemory" {
+                return @{
+                    Pattern       = '^\s*wrapper\.java\.initmemory\s*=\s*(.+)$'
+                    PrefixPattern = '^(\s*wrapper\.java\.initmemory\s*=\s*).*$'
+                }
+            }
+            "MaxMemory" {
+                return @{
+                    Pattern       = '^\s*wrapper\.java\.maxmemory\s*=\s*(.+)$'
+                    PrefixPattern = '^(\s*wrapper\.java\.maxmemory\s*=\s*).*$'
+                }
+            }
+            "MetaspaceSize" {
+                return @{
+                    Pattern       = '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=\s*(.+)$'
+                    PrefixPattern = '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=\s*).*$'
+                }
+            }
+            "MaxMetaspaceSize" {
+                return @{
+                    Pattern       = '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=\s*(.+)$'
+                    PrefixPattern = '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=\s*).*$'
+                }
+            }
+        }
+        return $null
+    }
+
+    function Find-ActiveMatches {
+        param([string[]]$Lines, [string]$Pattern)
+        $found = @()
+        for ($i = 0; $i -lt $Lines.Count; $i++) {
+            $line = [string]$Lines[$i]
+            $trimmed = $line.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith("#")) { continue }
+            if ($line -match $Pattern) {
+                $found += [PSCustomObject]@{
+                    Index = $i
+                    Line  = $line
+                    Value = $matches[1].Trim()
+                }
+            }
+        }
+        return @($found)
+    }
+
+    function Find-DuplicateAdditionalIndexes {
+        param([string[]]$Lines)
+        $entries = @()
+        for ($i = 0; $i -lt $Lines.Count; $i++) {
+            $line = [string]$Lines[$i]
+            $trimmed = $line.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith("#")) { continue }
+            if ($line -match '^\s*wrapper\.java\.additional\.(\d+)\s*=') {
+                $entries += [PSCustomObject]@{
+                    Number     = [int]$matches[1]
+                    LineNumber = $i + 1
+                    Line       = $line
+                }
+            }
+        }
+        return @($entries | Group-Object Number | Where-Object { $_.Count -gt 1 })
+    }
+
+    function Get-FileEncodingInfo {
+        param([string]$Path)
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            return @{ Encoding = (New-Object System.Text.UTF8Encoding($true)); Name = "UTF8-BOM" }
+        }
+        if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+            return @{ Encoding = [System.Text.Encoding]::Unicode; Name = "UTF16-LE" }
+        }
+        if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+            return @{ Encoding = [System.Text.Encoding]::BigEndianUnicode; Name = "UTF16-BE" }
+        }
+        return @{ Encoding = (New-Object System.Text.UTF8Encoding($false)); Name = "UTF8-NoBOM" }
+    }
+
+    $results = @()
     $approvedUpdates = @(
         $Updates |
         Where-Object {
@@ -946,6 +1124,7 @@ $MemoryUpdateScriptBlock = {
         }
     )
 
+    $remoteHost = $env:COMPUTERNAME
     $groups = @($approvedUpdates | Group-Object TargetWrapperPath)
     foreach ($group in $groups) {
         $wrapperPath = [string]$group.Name
@@ -955,95 +1134,144 @@ $MemoryUpdateScriptBlock = {
                     Application = $update.Application
                     Property    = $update.Property
                     Before      = $update.CurrentTargetValue
-                    After       = $update.CurrentTargetValue
                     Required    = $update.ReferenceValue
+                    Verified    = $update.CurrentTargetValue
                     Status      = "FAILED"
                     Message     = "Target wrapper.conf was not found"
                     WrapperPath = $wrapperPath
-                    BackupPath  = ""
+                    RemoteHost  = $remoteHost
+                    Encoding    = ""
                 }
             }
             continue
         }
 
-        $lines = @(Get-Content -LiteralPath $wrapperPath -ErrorAction Stop)
-        $pendingFileChanges = @()
-
-        foreach ($update in $group.Group) {
-            if ($update.Property -notin $allowedProperties) { continue }
-
-            $linePattern = switch ($update.Property) {
-                "InitMemory"       { '^\s*wrapper\.java\.initmemory\s*=' }
-                "MaxMemory"        { '^\s*wrapper\.java\.maxmemory\s*=' }
-                "MetaspaceSize"    { '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=' }
-                "MaxMetaspaceSize" { '^\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=' }
+        $hostMismatch = @(
+            $group.Group |
+            Where-Object {
+                -not [string]::IsNullOrWhiteSpace([string]$_.ValidatedTargetHost) -and
+                $_.ValidatedTargetHost -ine $remoteHost
             }
-
-            $matchedIndex = -1
-            for ($i = 0; $i -lt $lines.Count; $i++) {
-                $candidateLine = [string]$lines[$i]
-                $trimmedLine = $candidateLine.Trim()
-                if ([string]::IsNullOrWhiteSpace($trimmedLine) -or $trimmedLine.StartsWith("#")) { continue }
-                if ($candidateLine -match $linePattern) {
-                    $matchedIndex = $i
-                    break
+        )
+        if ($hostMismatch.Count -gt 0) {
+            foreach ($update in $group.Group) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = $update.CurrentTargetValue
+                    Required    = $update.ReferenceValue
+                    Verified    = $update.CurrentTargetValue
+                    Status      = "FAILED"
+                    Message     = "Remote hostname ($remoteHost) does not match validated Target hostname ($($update.ValidatedTargetHost))."
+                    WrapperPath = $wrapperPath
+                    RemoteHost  = $remoteHost
+                    Encoding    = ""
                 }
             }
+            continue
+        }
 
-            # Do not create missing lines.
-            if ($matchedIndex -lt 0) {
+        $encodingInfo = Get-FileEncodingInfo -Path $wrapperPath
+        $originalText = [System.IO.File]::ReadAllText($wrapperPath, $encodingInfo.Encoding)
+        $lineEnding = if ($originalText.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $lines = @($originalText -split "\r?\n")
+
+        $duplicateIndexes = @(Find-DuplicateAdditionalIndexes -Lines $lines)
+        if ($duplicateIndexes.Count -gt 0) {
+            $dupList = ($duplicateIndexes | ForEach-Object { "wrapper.java.additional.$($_.Name)" }) -join ", "
+            foreach ($update in $group.Group) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = $update.CurrentTargetValue
+                    Required    = $update.ReferenceValue
+                    Verified    = $update.CurrentTargetValue
+                    Status      = "FAILED"
+                    Message     = "Duplicate additional index detected ($dupList). Update blocked to prevent ambiguous configuration."
+                    WrapperPath = $wrapperPath
+                    RemoteHost  = $remoteHost
+                    Encoding    = $encodingInfo.Name
+                }
+            }
+            continue
+        }
+
+        $pendingFileChanges = @()
+        foreach ($update in $group.Group) {
+            if ($update.Property -notin $allowedProperties) { continue }
+            $def = Get-Definition -Property $update.Property
+            if ($null -eq $def) { continue }
+
+            $activeMatches = @(Find-ActiveMatches -Lines $lines -Pattern $def.Pattern)
+            if ($activeMatches.Count -eq 0) {
                 $results += [PSCustomObject]@{
                     Application = $update.Application
                     Property    = $update.Property
                     Before      = "Missing"
-                    After       = "Missing"
                     Required    = $update.ReferenceValue
+                    Verified    = "Missing"
                     Status      = "SKIPPED"
                     Message     = "Property not found on Target. No line was added."
                     WrapperPath = $wrapperPath
-                    BackupPath  = ""
+                    RemoteHost  = $remoteHost
+                    Encoding    = $encodingInfo.Name
                 }
                 continue
             }
 
-            $existingLine = [string]$lines[$matchedIndex]
+            if ($activeMatches.Count -gt 1) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = $update.CurrentTargetValue
+                    Required    = $update.ReferenceValue
+                    Verified    = ($activeMatches | ForEach-Object { $_.Value }) -join ", "
+                    Status      = "FAILED"
+                    Message     = "Duplicate active entries found for $($update.Property). Update blocked."
+                    WrapperPath = $wrapperPath
+                    RemoteHost  = $remoteHost
+                    Encoding    = $encodingInfo.Name
+                }
+                continue
+            }
+
+            $matchItem = $activeMatches[0]
+            $currentValue = [string]$matchItem.Value
+            if ($currentValue -ne [string]$update.CurrentTargetValue) {
+                $results += [PSCustomObject]@{
+                    Application = $update.Application
+                    Property    = $update.Property
+                    Before      = $currentValue
+                    Required    = $update.ReferenceValue
+                    Verified    = $currentValue
+                    Status      = "FAILED"
+                    Message     = "Target value changed since validation (expected '$($update.CurrentTargetValue)', found '$currentValue'). Revalidate before updating."
+                    WrapperPath = $wrapperPath
+                    RemoteHost  = $remoteHost
+                    Encoding    = $encodingInfo.Name
+                }
+                continue
+            }
+
+            $existingLine = [string]$matchItem.Line
             $replacementValue = [string]$update.ReferenceValue
             $newLine = $null
-
-            switch ($update.Property) {
-                "InitMemory" {
-                    if ($existingLine -match '^(\s*wrapper\.java\.initmemory\s*=\s*).*$') {
-                        $newLine = $matches[1] + $replacementValue
-                    }
-                }
-                "MaxMemory" {
-                    if ($existingLine -match '^(\s*wrapper\.java\.maxmemory\s*=\s*).*$') {
-                        $newLine = $matches[1] + $replacementValue
-                    }
-                }
-                "MetaspaceSize" {
-                    if ($existingLine -match '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MetaspaceSize\s*=\s*).*$') {
-                        $newLine = $matches[1] + $replacementValue
-                    }
-                }
-                "MaxMetaspaceSize" {
-                    if ($existingLine -match '^(\s*wrapper\.java\.additional\.\d+\s*=\s*-XX:MaxMetaspaceSize\s*=\s*).*$') {
-                        $newLine = $matches[1] + $replacementValue
-                    }
-                }
+            if ($existingLine -match $def.PrefixPattern) {
+                $newLine = $matches[1] + $replacementValue
             }
 
             if ($null -eq $newLine) {
                 $results += [PSCustomObject]@{
                     Application = $update.Application
                     Property    = $update.Property
-                    Before      = $update.CurrentTargetValue
-                    After       = $update.CurrentTargetValue
+                    Before      = $currentValue
                     Required    = $update.ReferenceValue
+                    Verified    = $currentValue
                     Status      = "FAILED"
                     Message     = "Existing wrapper line format did not match safely."
                     WrapperPath = $wrapperPath
-                    BackupPath  = ""
+                    RemoteHost  = $remoteHost
+                    Encoding    = $encodingInfo.Name
                 }
                 continue
             }
@@ -1052,45 +1280,72 @@ $MemoryUpdateScriptBlock = {
                 $results += [PSCustomObject]@{
                     Application = $update.Application
                     Property    = $update.Property
-                    Before      = $update.CurrentTargetValue
-                    After       = $replacementValue
+                    Before      = $currentValue
                     Required    = $update.ReferenceValue
+                    Verified    = $currentValue
                     Status      = "NO CHANGE"
                     Message     = "Target value already matched Reference."
                     WrapperPath = $wrapperPath
-                    BackupPath  = ""
+                    RemoteHost  = $remoteHost
+                    Encoding    = $encodingInfo.Name
                 }
                 continue
             }
 
             $pendingFileChanges += [PSCustomObject]@{
-                Index  = $matchedIndex
+                Index  = $matchItem.Index
                 NewVal = $newLine
                 Update = $update
+                Def    = $def
             }
         }
 
         if ($pendingFileChanges.Count -gt 0) {
-            $backupPath = "$wrapperPath.bak_mem_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
-            Copy-Item -LiteralPath $wrapperPath -Destination $backupPath -Force -ErrorAction Stop
-
             foreach ($chg in $pendingFileChanges) {
                 $lines[$chg.Index] = $chg.NewVal
             }
-            $lines | Set-Content -LiteralPath $wrapperPath -Encoding UTF8 -ErrorAction Stop
 
-            foreach ($chg in $pendingFileChanges) {
-                $u = $chg.Update
-                $results += [PSCustomObject]@{
-                    Application = $u.Application
-                    Property    = $u.Property
-                    Before      = $u.CurrentTargetValue
-                    After       = $u.ReferenceValue
-                    Required    = $u.ReferenceValue
-                    Status      = "UPDATED"
-                    Message     = "Updated existing memory property safely."
-                    WrapperPath = $wrapperPath
-                    BackupPath  = $backupPath
+            $newText = $lines -join $lineEnding
+            try {
+                [System.IO.File]::WriteAllText($wrapperPath, $newText, $encodingInfo.Encoding)
+                $verifyText = [System.IO.File]::ReadAllText($wrapperPath, $encodingInfo.Encoding)
+                $verifyLines = @($verifyText -split "\r?\n")
+
+                foreach ($chg in $pendingFileChanges) {
+                    $u = $chg.Update
+                    $verifiedMatches = @(Find-ActiveMatches -Lines $verifyLines -Pattern $chg.Def.Pattern)
+                    $verifiedValue = if ($verifiedMatches.Count -eq 1) { [string]$verifiedMatches[0].Value } else { "Unverified" }
+                    $verifiedOk = ($verifiedMatches.Count -eq 1 -and $verifiedValue -eq [string]$u.ReferenceValue)
+
+                    $results += [PSCustomObject]@{
+                        Application = $u.Application
+                        Property    = $u.Property
+                        Before      = $u.CurrentTargetValue
+                        Required    = $u.ReferenceValue
+                        Verified    = $verifiedValue
+                        Status      = if ($verifiedOk) { "UPDATED" } else { "FAILED" }
+                        Message     = if ($verifiedOk) { "Updated and verified existing memory property safely." } else { "Post-write verification failed (found '$verifiedValue')." }
+                        WrapperPath = $wrapperPath
+                        RemoteHost  = $remoteHost
+                        Encoding    = $encodingInfo.Name
+                    }
+                }
+            } catch {
+                $writeErr = $_.Exception.Message
+                foreach ($chg in $pendingFileChanges) {
+                    $u = $chg.Update
+                    $results += [PSCustomObject]@{
+                        Application = $u.Application
+                        Property    = $u.Property
+                        Before      = $u.CurrentTargetValue
+                        Required    = $u.ReferenceValue
+                        Verified    = $u.CurrentTargetValue
+                        Status      = "FAILED"
+                        Message     = "Failed to write wrapper.conf: $writeErr"
+                        WrapperPath = $wrapperPath
+                        RemoteHost  = $remoteHost
+                        Encoding    = $encodingInfo.Name
+                    }
                 }
             }
         }
@@ -1105,13 +1360,14 @@ $MemoryUpdateScriptBlock = {
 
 $form = New-Object System.Windows.Forms.Form -Property @{
     Text            = "Environment Validation Tool v$ToolVersion"
-    Size            = New-Object System.Drawing.Size(920, 680)
+    Size            = New-Object System.Drawing.Size(1100, 760)
+    MinimumSize     = New-Object System.Drawing.Size(960, 680)
     StartPosition   = "CenterScreen"
-    BackColor       = [System.Drawing.Color]::FromArgb(24, 24, 27)
+    BackColor       = [System.Drawing.Color]::FromArgb(17, 24, 39)
     ForeColor       = [System.Drawing.Color]::White
     Font            = New-Object System.Drawing.Font("Segoe UI", 9)
-    FormBorderStyle = "FixedSingle"
-    MaximizeBox     = $false
+    FormBorderStyle = "Sizable"
+    MaximizeBox     = $true
 }
 
 $lblHeader = New-Object System.Windows.Forms.Label -Property @{
@@ -1119,28 +1375,42 @@ $lblHeader = New-Object System.Windows.Forms.Label -Property @{
     Location  = New-Object System.Drawing.Point(16, 12)
     AutoSize  = $true
     Font      = New-Object System.Drawing.Font("Segoe UI", 14, [System.Drawing.FontStyle]::Bold)
-    ForeColor = [System.Drawing.Color]::DeepSkyBlue
+    ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
+}
+
+$lblHeaderBadge = New-Object System.Windows.Forms.Label -Property @{
+    Text      = "READ VALIDATION | MEMORY UPDATE"
+    Location  = New-Object System.Drawing.Point(740, 16)
+    Size      = New-Object System.Drawing.Size(325, 22)
+    TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+    Font      = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+    ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+    Anchor    = "Top, Right"
 }
 
 $grpInput = New-Object System.Windows.Forms.GroupBox -Property @{
     Text      = "Validation Scope"
-    ForeColor = [System.Drawing.Color]::Gainsboro
-    Location  = New-Object System.Drawing.Point(16, 42)
-    Size      = New-Object System.Drawing.Size(872, 88)
+    ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
+    BackColor = [System.Drawing.Color]::FromArgb(24, 31, 46)
+    Location  = New-Object System.Drawing.Point(16, 44)
+    Size      = New-Object System.Drawing.Size(1052, 92)
+    Anchor    = "Top, Left, Right"
 }
 
-function New-CompactInput ($LabelText, $LblX, $TxtX, $Width, $Y = 21) {
+function New-CompactInput ($LabelText, $LblX, $TxtX, $Width, $Y = 22) {
     $lbl = New-Object System.Windows.Forms.Label -Property @{
-        Text     = $LabelText
-        Location = New-Object System.Drawing.Point($LblX, ($Y + 3))
-        AutoSize = $true
+        Text      = $LabelText
+        Location  = New-Object System.Drawing.Point($LblX, ($Y + 3))
+        AutoSize  = $true
+        ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
     }
     $txt = New-Object System.Windows.Forms.TextBox -Property @{
         Location    = New-Object System.Drawing.Point($TxtX, $Y)
-        Size        = New-Object System.Drawing.Size($Width, 23)
-        BackColor   = [System.Drawing.Color]::FromArgb(45, 45, 48)
+        Size        = New-Object System.Drawing.Size($Width, 24)
+        BackColor   = [System.Drawing.Color]::FromArgb(15, 23, 42)
         ForeColor   = [System.Drawing.Color]::White
         BorderStyle = "FixedSingle"
+        Font        = New-Object System.Drawing.Font("Consolas", 9.5)
     }
     $grpInput.Controls.Add($lbl)
     $grpInput.Controls.Add($txt)
@@ -1148,25 +1418,49 @@ function New-CompactInput ($LabelText, $LblX, $TxtX, $Width, $Y = 21) {
 }
 
 # Row 1: Primary Server Validation Inputs
-$txtCustomer   = New-CompactInput "Customer:" 16 78 125 21
-$txtOld        = New-CompactInput "Old Server:" 215 285 160 21
-$txtNew        = New-CompactInput "New Server:" 457 530 160 21
+$txtCustomer   = New-CompactInput "Customer:" 16 82 160 22
+$txtOld        = New-CompactInput "Old Server:" 260 335 240 22
+$txtNew        = New-CompactInput "New Server:" 665 745 240 22
+
+$btnSwapServers = New-Object System.Windows.Forms.Button -Property @{
+    Text      = "<-> Swap"
+    Location  = New-Object System.Drawing.Point(585, 21)
+    Size      = New-Object System.Drawing.Size(68, 25)
+    BackColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+    ForeColor = [System.Drawing.Color]::White
+    FlatStyle = "Flat"
+    Font      = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+    Cursor    = [System.Windows.Forms.Cursors]::Hand
+}
+$btnSwapServers.FlatAppearance.BorderSize = 0
+$btnSwapServers.Add_Click({
+    $tmp = $txtOld.Text
+    $txtOld.Text = $txtNew.Text
+    $txtNew.Text = $tmp
+    $script:PendingMemoryUpdates = @()
+    $script:LastReportData = $null
+    $btnApplyMemoryUpdates.Enabled = $false
+    $statusPill.Text = "[ READY ]"
+    $statusPill.ForeColor = [System.Drawing.Color]::LightGray
+    $statusText.Text = "Server values swapped. Run Read / Validate again."
+})
+$grpInput.Controls.Add($btnSwapServers)
 
 # ==========================================================
 # MULTIPLE MANUAL MRT PAIRS
 # ==========================================================
 $lblManualHint = New-Object System.Windows.Forms.Label -Property @{
     Text      = "Manual MRT Pairs:"
-    Location  = New-Object System.Drawing.Point(16, 58)
+    Location  = New-Object System.Drawing.Point(16, 60)
     AutoSize  = $true
-    ForeColor = [System.Drawing.Color]::DeepSkyBlue
+    ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
     Font      = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
 }
 $grpInput.Controls.Add($lblManualHint)
 
 $lblManualPairCount = New-Object System.Windows.Forms.Label -Property @{
     Text      = "0 added"
-    Location  = New-Object System.Drawing.Point(126, 58)
+    Location  = New-Object System.Drawing.Point(128, 60)
     Size      = New-Object System.Drawing.Size(65, 20)
     ForeColor = [System.Drawing.Color]::LightGray
 }
@@ -1174,7 +1468,7 @@ $grpInput.Controls.Add($lblManualPairCount)
 
 $btnManageManualPairs = New-Object System.Windows.Forms.Button -Property @{
     Text      = "Add / Manage MRT Pairs"
-    Location  = New-Object System.Drawing.Point(198, 52)
+    Location  = New-Object System.Drawing.Point(200, 54)
     Size      = New-Object System.Drawing.Size(185, 27)
     BackColor = [System.Drawing.Color]::FromArgb(30, 64, 175)
     ForeColor = [System.Drawing.Color]::White
@@ -1186,58 +1480,244 @@ $grpInput.Controls.Add($btnManageManualPairs)
 
 $lblManualStatus = New-Object System.Windows.Forms.Label -Property @{
     Text      = "Optional. Add pairs only when automatic matching does not find the relationship."
-    Location  = New-Object System.Drawing.Point(395, 57)
-    Size      = New-Object System.Drawing.Size(455, 20)
-    ForeColor = [System.Drawing.Color]::DarkGray
+    Location  = New-Object System.Drawing.Point(400, 59)
+    Size      = New-Object System.Drawing.Size(580, 20)
+    ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
 }
 $grpInput.Controls.Add($lblManualStatus)
 
 $grpOutput = New-Object System.Windows.Forms.GroupBox -Property @{
     Text      = "Environment Validation Report"
-    ForeColor = [System.Drawing.Color]::Gainsboro
-    Location  = New-Object System.Drawing.Point(16, 136)
-    Size      = New-Object System.Drawing.Size(872, 426)
+    ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
+    BackColor = [System.Drawing.Color]::FromArgb(24, 31, 46)
+    Location  = New-Object System.Drawing.Point(16, 144)
+    Size      = New-Object System.Drawing.Size(1052, 496)
+    Anchor    = "Top, Bottom, Left, Right"
 }
 
+$lblFind = New-Object System.Windows.Forms.Label -Property @{
+    Text      = "Find:"
+    Location  = New-Object System.Drawing.Point(14, 21)
+    AutoSize  = $true
+    ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+    Font      = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+}
+$grpOutput.Controls.Add($lblFind)
+
+$txtFind = New-Object System.Windows.Forms.TextBox -Property @{
+    Location    = New-Object System.Drawing.Point(52, 18)
+    Size        = New-Object System.Drawing.Size(210, 22)
+    BackColor   = [System.Drawing.Color]::FromArgb(15, 23, 42)
+    ForeColor   = [System.Drawing.Color]::White
+    BorderStyle = "FixedSingle"
+}
+$grpOutput.Controls.Add($txtFind)
+
+$btnFindNext = New-Object System.Windows.Forms.Button -Property @{
+    Text      = "Find Next"
+    Location  = New-Object System.Drawing.Point(268, 17)
+    Size      = New-Object System.Drawing.Size(78, 24)
+    BackColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+    ForeColor = [System.Drawing.Color]::White
+    FlatStyle = "Flat"
+    Font      = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+    Cursor    = [System.Windows.Forms.Cursors]::Hand
+}
+$btnFindNext.FlatAppearance.BorderSize = 0
+$grpOutput.Controls.Add($btnFindNext)
+
+$lblJumpSection = New-Object System.Windows.Forms.Label -Property @{
+    Text      = "Jump to:"
+    Location  = New-Object System.Drawing.Point(670, 21)
+    AutoSize  = $true
+    ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+    Font      = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+    Anchor    = "Top, Right"
+}
+$grpOutput.Controls.Add($lblJumpSection)
+
+$cmbJumpSection = New-Object System.Windows.Forms.ComboBox -Property @{
+    Location      = New-Object System.Drawing.Point(728, 18)
+    Size          = New-Object System.Drawing.Size(205, 22)
+    BackColor     = [System.Drawing.Color]::FromArgb(15, 23, 42)
+    ForeColor     = [System.Drawing.Color]::White
+    FlatStyle     = "Flat"
+    DropDownStyle = "DropDownList"
+    Anchor        = "Top, Right"
+}
+[void]$cmbJumpSection.Items.AddRange(@(
+    "Top of Report",
+    "QUICK SUMMARY",
+    "ENVIRONMENT INVENTORY",
+    "1. APPLICATION DISCOVERY",
+    "2. TARGET SERVICE",
+    "3. DIRECTORY",
+    "4. ENVIRONMENT VALIDATION",
+    "ACTIVE MQ",
+    "PORT COLLISION",
+    "5.1 WRAPPER",
+    "6. LOG ACTIVITY",
+    "7. OPERATIONAL FINDINGS",
+    "8. ENVIRONMENT DIFFERENCES",
+    "9. FINDINGS",
+    "10. FINAL VALIDATION",
+    "MEMORY UPDATE EXECUTION"
+))
+$cmbJumpSection.SelectedIndex = 0
+$grpOutput.Controls.Add($cmbJumpSection)
+
+$btnCopyReport = New-Object System.Windows.Forms.Button -Property @{
+    Text      = "Copy Report"
+    Location  = New-Object System.Drawing.Point(940, 17)
+    Size      = New-Object System.Drawing.Size(98, 24)
+    BackColor = [System.Drawing.Color]::FromArgb(30, 64, 175)
+    ForeColor = [System.Drawing.Color]::White
+    FlatStyle = "Flat"
+    Font      = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+    Cursor    = [System.Windows.Forms.Cursors]::Hand
+    Anchor    = "Top, Right"
+}
+$btnCopyReport.FlatAppearance.BorderSize = 0
+$grpOutput.Controls.Add($btnCopyReport)
+
 $output = New-Object System.Windows.Forms.RichTextBox -Property @{
-    Location    = New-Object System.Drawing.Point(10, 22)
-    Size        = New-Object System.Drawing.Size(852, 392)
-    BackColor   = [System.Drawing.Color]::FromArgb(12, 12, 12)
-    ForeColor   = [System.Drawing.Color]::Lime
-    Font        = New-Object System.Drawing.Font("Consolas", 9.5)
+    Location    = New-Object System.Drawing.Point(12, 48)
+    Size        = New-Object System.Drawing.Size(1028, 436)
+    BackColor   = [System.Drawing.Color]::FromArgb(9, 13, 22)
+    ForeColor   = [System.Drawing.Color]::FromArgb(203, 213, 225)
+    Font        = New-Object System.Drawing.Font("Consolas", 10)
     ReadOnly    = $true
     WordWrap    = $false
     BorderStyle = "None"
     ScrollBars  = "Both"
+    Anchor      = "Top, Bottom, Left, Right"
 }
 $grpOutput.Controls.Add($output)
+
+$script:LastFindIndex = 0
+$btnFindNext.Add_Click({
+    $q = $txtFind.Text
+    if ([string]::IsNullOrWhiteSpace($q) -or [string]::IsNullOrWhiteSpace($output.Text)) { return }
+    $pos = $output.Find($q, $script:LastFindIndex, [System.Windows.Forms.RichTextBoxFinds]::None)
+    if ($pos -lt 0 -and $script:LastFindIndex -gt 0) {
+        $script:LastFindIndex = 0
+        $pos = $output.Find($q, 0, [System.Windows.Forms.RichTextBoxFinds]::None)
+    }
+    if ($pos -ge 0) {
+        $output.Select($pos, $q.Length)
+        $output.ScrollToCaret()
+        $output.Focus()
+        $script:LastFindIndex = $pos + $q.Length
+    }
+})
+
+$txtFind.Add_KeyDown({
+    param($sender, $e)
+    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+        $btnFindNext.PerformClick()
+        $e.SuppressKeyPress = $true
+    }
+})
+
+$cmbJumpSection.Add_SelectedIndexChanged({
+    $sel = [string]$cmbJumpSection.SelectedItem
+    if ([string]::IsNullOrWhiteSpace($output.Text)) { return }
+    if ($sel -eq "Top of Report") {
+        $output.SelectionStart = 0
+        $output.SelectionLength = 0
+        $output.ScrollToCaret()
+        return
+    }
+    $pos = $output.Find($sel, [System.Windows.Forms.RichTextBoxFinds]::None)
+    if ($pos -ge 0) {
+        $output.SelectionStart = $pos
+        $output.SelectionLength = 0
+        $output.ScrollToCaret()
+    }
+})
+
+$btnCopyReport.Add_Click({
+    if ([string]::IsNullOrWhiteSpace($output.Text)) {
+        [System.Windows.Forms.MessageBox]::Show("There is no report to copy.", "No Data") | Out-Null
+        return
+    }
+    [System.Windows.Forms.Clipboard]::SetText($output.Text)
+    $statusText.Text = "Full terminal report copied to clipboard!"
+})
+
+function Format-ReportRichText {
+    param([System.Windows.Forms.RichTextBox]$Box)
+    if ($null -eq $Box -or [string]::IsNullOrWhiteSpace($Box.Text)) { return }
+    $Box.SuspendLayout()
+    try {
+        $lines = $Box.Lines
+        $offset = 0
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $ln = $lines[$i]
+            $len = $ln.Length
+            if ($len -gt 0) {
+                $color = [System.Drawing.Color]::FromArgb(203, 213, 225)
+                if ($ln -match '\[FAIL\]|VALIDATION REVIEW REQUIRED|UPDATE FAILED') {
+                    $color = [System.Drawing.Color]::FromArgb(248, 113, 113)
+                } elseif ($ln -match '\[WARNING\]|\[REVIEW\]|PARTIAL UPDATE|WITH WARNINGS') {
+                    $color = [System.Drawing.Color]::FromArgb(251, 191, 36)
+                } elseif ($ln -match '\[PASS\]|\[UPDATED\]|VALIDATION PASSED|ENVIRONMENT HEALTHY') {
+                    $color = [System.Drawing.Color]::FromArgb(52, 211, 153)
+                } elseif ($ln -match '\[INFO\]|\[MANUALLY VERIFIED\]|\[AUTO MATCHED\]') {
+                    $color = [System.Drawing.Color]::FromArgb(56, 189, 248)
+                } elseif ($ln -match '^={10,}$|^-{10,}$|^ENVIRONMENT VALIDATION REPORT|^\d+\.|^QUICK SUMMARY|^ENVIRONMENT INVENTORY|^ACTIVE MQ|^PORT COLLISION|^TARGET SERVICE ACCOUNT|^AUTOMATICALLY UPDATABLE|^MANUAL WRAPPER|^ENVIRONMENT BUILD|^INFORMATIONAL|^MEMORY UPDATE EXECUTION') {
+                    $color = [System.Drawing.Color]::FromArgb(125, 211, 252)
+                }
+                $Box.Select($offset, $len)
+                $Box.SelectionColor = $color
+            }
+            $offset += $len + 1
+        }
+        $Box.Select(0, 0)
+        $Box.ScrollToCaret()
+    } finally {
+        $Box.ResumeLayout()
+    }
+}
 
 function New-ActionBtn ($Text, $X, $Width, $Color) {
     $btn = New-Object System.Windows.Forms.Button -Property @{
         Text      = $Text
-        Location  = New-Object System.Drawing.Point($X, 575)
+        Location  = New-Object System.Drawing.Point($X, 650)
         Size      = New-Object System.Drawing.Size($Width, 34)
         BackColor = $Color
         ForeColor = [System.Drawing.Color]::White
         FlatStyle = "Flat"
         Font      = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
         Cursor    = [System.Windows.Forms.Cursors]::Hand
+        Anchor    = "Bottom, Left"
     }
     $btn.FlatAppearance.BorderSize = 0
     $form.Controls.Add($btn)
     return $btn
 }
 
-$btnRun                = New-ActionBtn "Read / Validate" 16 145 ([System.Drawing.Color]::FromArgb(22, 163, 74))
-$btnApplyMemoryUpdates = New-ActionBtn "Apply Memory Updates" 170 175 ([System.Drawing.Color]::FromArgb(185, 28, 28))
+$btnRun                = New-ActionBtn "Read / Validate" 16 150 ([System.Drawing.Color]::FromArgb(22, 163, 74))
+$btnApplyMemoryUpdates = New-ActionBtn "Apply Memory Updates" 176 185 ([System.Drawing.Color]::FromArgb(55, 65, 81))
+$btnApplyMemoryUpdates.Add_EnabledChanged({
+    if ($btnApplyMemoryUpdates.Enabled) {
+        $btnApplyMemoryUpdates.BackColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
+        $btnApplyMemoryUpdates.ForeColor = [System.Drawing.Color]::White
+    } else {
+        $btnApplyMemoryUpdates.BackColor = [System.Drawing.Color]::FromArgb(55, 65, 81)
+        $btnApplyMemoryUpdates.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
+    }
+})
 $btnApplyMemoryUpdates.Enabled = $false
-$btnExportHtml         = New-ActionBtn "Export HTML" 354 125 ([System.Drawing.Color]::FromArgb(37, 99, 235))
-$btnExportTxt          = New-ActionBtn "Export TXT" 488 115 ([System.Drawing.Color]::FromArgb(30, 64, 175))
-$btnCopySummary        = New-ActionBtn "Copy Summary" 612 130 ([System.Drawing.Color]::FromArgb(79, 70, 229))
-$btnClear              = New-ActionBtn "Clear" 751 105 ([System.Drawing.Color]::FromArgb(71, 85, 105))
+$btnApplyMemoryUpdates.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
+$btnExportHtml         = New-ActionBtn "Export HTML" 371 130 ([System.Drawing.Color]::FromArgb(37, 99, 235))
+$btnExportTxt          = New-ActionBtn "Export TXT" 511 120 ([System.Drawing.Color]::FromArgb(30, 64, 175))
+$btnCopySummary        = New-ActionBtn "Copy Summary" 641 135 ([System.Drawing.Color]::FromArgb(79, 70, 229))
+$btnClear              = New-ActionBtn "Clear" 786 110 ([System.Drawing.Color]::FromArgb(71, 85, 105))
+$form.AcceptButton = $btnRun
 
 $statusBar = New-Object System.Windows.Forms.StatusStrip -Property @{
-    BackColor  = [System.Drawing.Color]::FromArgb(38, 38, 42)
+    BackColor  = [System.Drawing.Color]::FromArgb(30, 41, 59)
     SizingGrip = $false
 }
 $statusPill = New-Object System.Windows.Forms.ToolStripStatusLabel -Property @{
@@ -1246,7 +1726,7 @@ $statusPill = New-Object System.Windows.Forms.ToolStripStatusLabel -Property @{
     Font      = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
 }
 $statusText = New-Object System.Windows.Forms.ToolStripStatusLabel -Property @{
-    Text      = "Enter server names and click Run Validation"
+    Text      = "Enter server names and click Read / Validate"
     ForeColor = [System.Drawing.Color]::Gainsboro
     Spring    = $true
     TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
@@ -1262,7 +1742,7 @@ $progressBar = New-Object System.Windows.Forms.ToolStripProgressBar -Property @{
 [void]$statusBar.Items.Add($statusText)
 [void]$statusBar.Items.Add($progressBar)
 
-$form.Controls.AddRange(@($lblHeader, $grpInput, $grpOutput, $statusBar))
+$form.Controls.AddRange(@($lblHeader, $lblHeaderBadge, $grpInput, $grpOutput, $statusBar))
 
 # ==========================================================
 # MANUAL MRT PAIR MANAGER
@@ -1351,12 +1831,12 @@ $btnManageManualPairs.Add_Click({
 
     $oldColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
     $oldColumn.Name = "OldMrt"
-    $oldColumn.HeaderText = "Reference / Old MRT"
+    $oldColumn.HeaderText = "Reference MRT Display Name"
     $oldColumn.DataPropertyName = "OldMrt"
 
     $newColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
     $newColumn.Name = "NewMrt"
-    $newColumn.HeaderText = "Target / New MRT"
+    $newColumn.HeaderText = "Target MRT Display Name"
     $newColumn.DataPropertyName = "NewMrt"
 
     $statusColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
@@ -1372,7 +1852,17 @@ $btnManageManualPairs.Add_Click({
     function Refresh-ManualPairGrid {
         $gridManualPairs.Rows.Clear()
         foreach ($pair in $script:ManualMrtPairs) {
-            [void]$gridManualPairs.Rows.Add($pair.OldMrt, $pair.NewMrt, "MANUALLY VERIFIED")
+            $oldGridValue = if ($pair.PSObject.Properties["OldDisplay"] -and -not [string]::IsNullOrWhiteSpace([string]$pair.OldDisplay)) {
+                [string]$pair.OldDisplay
+            } else {
+                [string]$pair.OldMrt
+            }
+            $newGridValue = if ($pair.PSObject.Properties["NewDisplay"] -and -not [string]::IsNullOrWhiteSpace([string]$pair.NewDisplay)) {
+                [string]$pair.NewDisplay
+            } else {
+                [string]$pair.NewMrt
+            }
+            [void]$gridManualPairs.Rows.Add($oldGridValue, $newGridValue, "MANUALLY VERIFIED")
         }
         $lblManualPairCount.Text = "$($script:ManualMrtPairs.Count) added"
         if ($script:ManualMrtPairs.Count -gt 0) {
@@ -1388,30 +1878,73 @@ $btnManageManualPairs.Add_Click({
         $cmbPairOld.Text = ""
         $cmbPairNew.Text = ""
 
+        # ManualMrtPairs always stores actual service names.
+        # DisplayName is used only for presentation in these dropdowns.
         $usedOld = @($script:ManualMrtPairs | ForEach-Object { $_.OldMrt })
         $usedNew = @($script:ManualMrtPairs | ForEach-Object { $_.NewMrt })
 
         $oldOptions = @($script:AvailableOldMRTs | Where-Object { $_.ServiceName -notin $usedOld })
-        $newOptions = @($script:AvailableNewMRTs | Where-Object { $_.ServiceName -notin $usedNew -and $_.DisplayName -notin $usedNew })
+        $newOptions = @($script:AvailableNewMRTs | Where-Object { $_.ServiceName -notin $usedNew })
 
+        # Use objects so ComboBox can display the friendly Windows service name while retaining the actual service name.
         foreach ($oldItem in $oldOptions) {
-            [void]$cmbPairOld.Items.Add($oldItem.ServiceName)
+            $oldDisplay = if (-not [string]::IsNullOrWhiteSpace([string]$oldItem.DisplayName)) { [string]$oldItem.DisplayName } else { [string]$oldItem.ServiceName }
+            [void]$cmbPairOld.Items.Add([PSCustomObject]@{
+                DisplayName = $oldDisplay
+                ServiceName = [string]$oldItem.ServiceName
+                RuntimeRoot = [string]$oldItem.RuntimeRoot
+            })
         }
         foreach ($newItem in $newOptions) {
-            $newDisplay = if ($newItem.DisplayName) { $newItem.DisplayName } else { $newItem.ServiceName }
-            [void]$cmbPairNew.Items.Add($newDisplay)
+            $newDisplay = if (-not [string]::IsNullOrWhiteSpace([string]$newItem.DisplayName)) { [string]$newItem.DisplayName } else { [string]$newItem.ServiceName }
+            [void]$cmbPairNew.Items.Add([PSCustomObject]@{
+                DisplayName = $newDisplay
+                ServiceName = [string]$newItem.ServiceName
+                RuntimeRoot = [string]$newItem.RuntimeRoot
+            })
         }
+
+        # Both dropdowns display Windows service DisplayName; SelectedItem.ServiceName retains the real service name.
+        $cmbPairOld.DisplayMember = "DisplayName"
+        $cmbPairOld.ValueMember = "ServiceName"
+        $cmbPairNew.DisplayMember = "DisplayName"
+        $cmbPairNew.ValueMember = "ServiceName"
 
         if ($cmbPairOld.Items.Count -gt 0) { $cmbPairOld.SelectedIndex = 0 }
         if ($cmbPairNew.Items.Count -gt 0) { $cmbPairNew.SelectedIndex = 0 }
     }
 
     $btnAddManualPair.Add_Click({
-        $oldValue = $cmbPairOld.Text.Trim()
-        $newValue = $cmbPairNew.Text.Trim()
+        $oldSelectedItem = $cmbPairOld.SelectedItem
+        $newSelectedItem = $cmbPairNew.SelectedItem
+
+        $oldValue = if ($null -ne $oldSelectedItem -and $oldSelectedItem.PSObject.Properties["ServiceName"]) {
+            [string]$oldSelectedItem.ServiceName
+        } else {
+            $cmbPairOld.Text.Trim()
+        }
+
+        $newValue = if ($null -ne $newSelectedItem -and $newSelectedItem.PSObject.Properties["ServiceName"]) {
+            [string]$newSelectedItem.ServiceName
+        } else {
+            $cmbPairNew.Text.Trim()
+        }
+
+        $oldDisplayValue = if ($null -ne $oldSelectedItem -and $oldSelectedItem.PSObject.Properties["DisplayName"]) {
+            [string]$oldSelectedItem.DisplayName
+        } else {
+            $cmbPairOld.Text.Trim()
+        }
+
+        $newDisplayValue = if ($null -ne $newSelectedItem -and $newSelectedItem.PSObject.Properties["DisplayName"]) {
+            [string]$newSelectedItem.DisplayName
+        } else {
+            $cmbPairNew.Text.Trim()
+        }
+
         if ([string]::IsNullOrWhiteSpace($oldValue) -or [string]::IsNullOrWhiteSpace($newValue)) {
             [System.Windows.Forms.MessageBox]::Show(
-                "Enter both the Reference/Old MRT and Target/New MRT.",
+                "Select both the Reference/Old MRT and Target/New MRT.",
                 "Missing MRT Pair"
             ) | Out-Null
             return
@@ -1425,8 +1958,12 @@ $btnManageManualPairs.Add_Click({
             return
         }
         $manualPairEntry = [PSCustomObject]@{
+            # Real Windows service names used by backend matching.
             OldMrt       = $oldValue
             NewMrt       = $newValue
+            # Friendly names used only in Manual Pair Manager UI.
+            OldDisplay   = $oldDisplayValue
+            NewDisplay   = $newDisplayValue
             Verification = "MANUALLY VERIFIED"
         }
         [void]$script:ManualMrtPairs.Add([PSObject]$manualPairEntry)
@@ -1547,7 +2084,7 @@ $btnCopySummary.Add_Click({
     $scopeLines = if ($d.SingleServerMode) {
         "Server      : $($d.NewServer)`r`nApplications Detected: $($d.NewData.Applications.Count)"
     } else {
-        "Reference   : $($d.OldServer)`r`nTarget      : $($d.NewServer)`r`nApplications Matched : $($d.MatchedPairs.Count) / $($d.OldData.Applications.Count)"
+        "Reference   : $($d.OldServer)`r`nTarget      : $($d.NewServer)`r`nApplications Matched : $($d.MatchedPairs.Count) / $($d.OldData.Applications.Count)`r`nMemory Configuration : $($d.MemoryMatchedCount) / $($d.MemoryTotalMrtCount) MRTs Matched`r`nMemory Differences   : $($d.MemoryDifferenceCount)"
     }
     $summary = @"
 ==================================================
@@ -1698,9 +2235,12 @@ $btnRun.Add_Click({
         $script:AvailableOldMRTs = @(
             $OldData.Applications |
             ForEach-Object {
+                $appSvcName = $_.ServiceName
+                $matchedOldSvc = $OldData.AllMuleServices | Where-Object { $_.ServiceName -ieq $appSvcName } | Select-Object -First 1
+                $oldDisp = if ($matchedOldSvc -and -not [string]::IsNullOrWhiteSpace([string]$matchedOldSvc.DisplayName)) { [string]$matchedOldSvc.DisplayName } else { [string]$appSvcName }
                 [PSCustomObject]@{
-                    ServiceName = $_.ServiceName
-                    DisplayName = $_.ServiceName
+                    ServiceName = $appSvcName
+                    DisplayName = $oldDisp
                     RuntimeRoot = $_.RuntimeRoot
                 }
             }
@@ -1886,6 +2426,8 @@ $btnRun.Add_Click({
                 $Report.Add("====================================================================================")
 
                 $output.Text = $Report -join [Environment]::NewLine
+        $script:LastFindIndex = 0
+        Format-ReportRichText -Box $output
                 $progressBar.Value = 0
                 $progressBar.Visible = $false
                 $statusPill.Text = "[ MANUAL RESOLUTION REQUIRED ]"
@@ -2069,6 +2611,26 @@ $btnRun.Add_Click({
         } else {
             $Report.Add("Service Account Differences : [INFO] $acctMismatch difference(s)")
         }
+
+        $targetAccounts = @(
+            $NewData.AllMuleServices |
+            Where-Object { $_.State -eq "Running" } |
+            Group-Object StartName
+        )
+        $Report.Add("")
+        $Report.Add("TARGET SERVICE ACCOUNT SUMMARY")
+        $Report.Add("----------------------------------------")
+        if ($targetAccounts.Count -eq 0) {
+            $Report.Add("[INFO] No running Mule service accounts were detected.")
+        } else {
+            foreach ($accountGroup in $targetAccounts) {
+                $accountName = if ([string]::IsNullOrWhiteSpace([string]$accountGroup.Name)) { "Unknown" } else { [string]$accountGroup.Name }
+                $accountCount = [int]$accountGroup.Count
+                $accountLine = ("{0,-35} MRTs={1}" -f $accountName, $accountCount)
+                $Report.Add($accountLine)
+            }
+        }
+        $Report.Add("Assessment: Review Target account against approved service identity.")
 
         # 3. DIRECTORY, JCONN & TEMP STRUCTURE
         $directoryTitle = if ($SingleServerMode) {
@@ -2358,18 +2920,33 @@ $btnRun.Add_Click({
         }
 
         # ACTIVE MQ
+        $amqServiceDetected = $null -ne $amqSvc
+        $amqServiceState = if ($amqSvc) { [string]$amqSvc.Status } else { "Not Detected" }
+        $amqServiceStartMode = if ($amqSvc) { [string]$amqSvc.StartType } else { "Unknown" }
+        $amqPorts = @($NewData.AmqListeningPorts | Sort-Object -Unique)
+        $amqWarningReason = @()
+        if ($nAmq -and -not $amqServiceDetected) {
+            $amqWarningReason += "AMQ folder detected but Windows service was not detected"
+        }
+        if ($nAmq -and $amqPorts.Count -eq 0) {
+            $amqWarningReason += "No approved AMQ listener port detected"
+        }
+        if ($amqSvc -and $amqSvc.Status -ne "Running") {
+            $amqWarningReason += "AMQ service is not running"
+        }
+
         $Report.Add("")
         $Report.Add("ACTIVE MQ")
         $Report.Add("----------------------------------------")
-        $Report.Add("Installed : " + $(if ($nAmq) { "YES" } else { "NO" }))
-        if ($amqSvc) {
-            $Report.Add("Service   : $($amqSvc.Name)")
-            $Report.Add("State     : $($amqSvc.Status)")
+        $Report.Add("Installed        : " + $(if ($nAmq) { "YES" } else { "NO" }))
+        $Report.Add("Service Detected : " + $(if ($amqServiceDetected) { "YES" } else { "NO" }))
+        $Report.Add("Service State    : $amqServiceState")
+        $Report.Add("Start Mode       : $amqServiceStartMode")
+        $Report.Add("Listener Ports   : " + $(if ($amqPorts.Count -gt 0) { $amqPorts -join ", " } else { "None" }))
+        if ($amqWarningReason.Count -gt 0) {
+            $Report.Add("Warning Reason   : " + ($amqWarningReason -join "; "))
         }
-        if ($amqListening) {
-            $Report.Add("Port      : $($NewData.AmqListeningPorts[0])")
-        }
-        $Report.Add("Status    : $amqStatus")
+        $Report.Add("Status           : $amqStatus")
 
         # PORT COLLISION ANALYSIS
         Add-ReportSection -Report $Report -Title "PORT COLLISION ANALYSIS"
@@ -2417,7 +2994,7 @@ $btnRun.Add_Click({
             $_.CpsHostReachable -and $_.CpsHostReachable -ne "Not Configured"
         })
         if ($cpsConfiguredApps.Count -eq 0) {
-            $Report.Add("[INFO] CPS host is not configured in any runtime. Ping test is not applicable.")
+            $Report.Add("[INFO] CPS host is not configured in any Target runtime. Ping test is not applicable.")
         } else {
             foreach ($app in $cpsConfiguredApps) {
                 $name = Get-NormalizedAppKey -ServiceName $app.ServiceName -RuntimeRoot $app.RuntimeRoot
@@ -2619,19 +3196,69 @@ $btnRun.Add_Click({
         if ($ValidationActions.Count -eq 0 -and $script:FixRecommendations.Count -eq 0 -and $InfoItems.Count -eq 0 -and $RiskItems.Count -eq 0) {
             $Report.Add("[PASS] No review actions required.")
         } else {
-            foreach ($a in $ValidationActions) { $Report.Add("[$($a.Severity)] $($a.Item) - $($a.Action)") }
+            $envBuildProps = @("Temp Folder", "Temp Root Folder", "Folder", "Subfolders: JConn_CPS", "ActiveMQ")
             if (-not $SingleServerMode) {
-                foreach ($fix in $script:FixRecommendations) {
-                    $requiredText = if (-not [string]::IsNullOrWhiteSpace([string]$fix.Required)) {
-                        $fix.Required
-                    } else {
-                        "Match Reference configuration"
+                $autoUpdateFindings = @(
+                    $script:FixRecommendations |
+                    Where-Object { $_.Property -in $script:WritableWrapperProperties }
+                )
+                $manualWrapperFindings = @(
+                    $script:FixRecommendations |
+                    Where-Object {
+                        $_.Property -notin $script:WritableWrapperProperties -and
+                        $_.Property -notin $envBuildProps
                     }
-                    $Report.Add("[FAIL] $($fix.Application) / $($fix.Property): Reference='$($fix.OldValue)' Target='$($fix.NewValue)' | Required='$requiredText'")
+                )
+                $environmentBuildFindings = @(
+                    $script:FixRecommendations |
+                    Where-Object { $_.Property -in $envBuildProps }
+                )
+
+                if ($autoUpdateFindings.Count -gt 0) {
+                    $Report.Add("")
+                    $Report.Add("AUTOMATICALLY UPDATABLE")
+                    $Report.Add("----------------------------------------")
+                    foreach ($fix in $autoUpdateFindings) {
+                        $requiredText = if (-not [string]::IsNullOrWhiteSpace([string]$fix.Required)) { $fix.Required } else { "Match Reference configuration" }
+                        $Report.Add("[FAIL] $($fix.Application) / $($fix.Property): Reference='$($fix.OldValue)' Target='$($fix.NewValue)' | Required='$requiredText'")
+                    }
+                }
+                if ($manualWrapperFindings.Count -gt 0) {
+                    $Report.Add("")
+                    $Report.Add("MANUAL WRAPPER CONFIGURATION REQUIRED")
+                    $Report.Add("----------------------------------------")
+                    foreach ($fix in $manualWrapperFindings) {
+                        $requiredText = if (-not [string]::IsNullOrWhiteSpace([string]$fix.Required)) { $fix.Required } else { "Match Reference configuration" }
+                        $Report.Add("[FAIL] $($fix.Application) / $($fix.Property): Reference='$($fix.OldValue)' Target='$($fix.NewValue)' | Required='$requiredText'")
+                    }
+                }
+                if ($environmentBuildFindings.Count -gt 0) {
+                    $Report.Add("")
+                    $Report.Add("ENVIRONMENT BUILD REQUIRED")
+                    $Report.Add("----------------------------------------")
+                    foreach ($fix in $environmentBuildFindings) {
+                        $requiredText = if (-not [string]::IsNullOrWhiteSpace([string]$fix.Required)) { $fix.Required } else { "Match Reference configuration" }
+                        $Report.Add("[FAIL] $($fix.Application) / $($fix.Property): Reference='$($fix.OldValue)' Target='$($fix.NewValue)' | Required='$requiredText'")
+                    }
                 }
             }
-            foreach ($ri in $RiskItems) { $Report.Add("[REVIEW] $ri") }
-            foreach ($ii in $InfoItems) { $Report.Add("[INFO] $ii") }
+            $remainingRiskItems = @(
+                $RiskItems |
+                Where-Object {
+                    $r = $_
+                    -not (
+                        $script:FixRecommendations.Count -gt 0 -and
+                        ($r -match '^Service temp folder missing for ' -or $r -match '^Temp Root folder missing' -or $r -match '^JConn_CPS populated on Reference' -or $r -match '^ActiveMQ present on Reference' -or $r -match ' missing on Target$')
+                    )
+                }
+            )
+            foreach ($ri in $remainingRiskItems) { $Report.Add("[REVIEW] $ri") }
+            if ($InfoItems.Count -gt 0) {
+                $Report.Add("")
+                $Report.Add("INFORMATIONAL")
+                $Report.Add("----------------------------------------")
+                foreach ($ii in $InfoItems) { $Report.Add("[INFO] $ii") }
+            }
         }
 
         Add-ReportSection -Report $Report -Title "10. FINAL VALIDATION RESULT"
@@ -2650,6 +3277,27 @@ $btnRun.Add_Click({
         $Report.Add("")
         $Report.Add(("FINAL RESULT : {0}" -f $recommendation))
         $Report.Add("====================================================================================")
+
+        # Memory Summary Calculation
+        $memoryKeys = @("InitMemory", "MaxMemory", "MetaspaceSize", "MaxMetaspaceSize")
+        $memoryMatchedMrtCount = 0
+        $memoryDifferenceCount = 0
+        foreach ($pair in $matchedPairs) {
+            $oldMemParsed = Parse-WrapperConf -Content $pair.OldApp.WrapperLines
+            $newMemParsed = Parse-WrapperConf -Content $pair.NewApp.WrapperLines
+            $allMemoryMatched = $true
+            foreach ($memoryKey in $memoryKeys) {
+                $oldValue = [string]$oldMemParsed[$memoryKey]
+                $newValue = [string]$newMemParsed[$memoryKey]
+                if ($oldValue -ne $newValue) {
+                    $allMemoryMatched = $false
+                    $memoryDifferenceCount++
+                }
+            }
+            if ($allMemoryMatched) {
+                $memoryMatchedMrtCount++
+            }
+        }
 
         # Insert QUICK SUMMARY at top (right after OS line) with finalized counts
         $detectedMrtVersion = if ($distinctMrt.Count -eq 1) {
@@ -2671,6 +3319,8 @@ $btnRun.Add_Click({
             $quickSummaryLines = [string[]]@('', 'QUICK SUMMARY', ('-' * 84),
                 ("Applications Matched  : {0}/{1}" -f $matchedPairs.Count, $OldData.Applications.Count),
                 ("MRT Version           : {0}" -f $detectedMrtVersion),
+                ("Memory Configuration  : {0}/{1} MRTs Matched" -f $memoryMatchedMrtCount, $matchedPairs.Count),
+                ("Memory Differences    : {0}" -f $memoryDifferenceCount),
                 ("Wrapper Match         : {0}/{1}" -f $wrapPassCount, $matchedPairs.Count),
                 ("Services Running      : {0}" -f $NewData.Applications.Count),
                 ("Operational Findings  : {0}" -f $totalCritical),
@@ -2679,6 +3329,8 @@ $btnRun.Add_Click({
         $Report.InsertRange($quickSummaryInsertIdx, $quickSummaryLines)
 
         $output.Text = $Report -join [Environment]::NewLine
+        $script:LastFindIndex = 0
+        Format-ReportRichText -Box $output
         $progressBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
         $progressBar.Value = 100
         $progressBar.Visible = $true
@@ -2692,7 +3344,13 @@ $btnRun.Add_Click({
             $statusText.Text = "Validation finished in $Duration seconds" + $(if ($manualPairActive) { " (Manual Comparison Applied)" } else { "" })
         }
 
+        foreach ($pendingUpdate in $script:PendingMemoryUpdates) {
+            $pendingUpdate.ValidatedTargetHost = [string]$NewData.Metrics.HostName
+        }
+
         $script:LastReportData = @{
+            Operation            = "READ / VALIDATE"
+            ToolVersion          = $script:ToolVersion
             Customer             = $txtCustomer.Text
             OldServer            = $OldServer
             NewServer            = $NewServer
@@ -2717,6 +3375,9 @@ $btnRun.Add_Click({
             RequiredMissingOnNew = $RequiredMissingOnNew
             FixRecommendations   = $script:FixRecommendations
             PendingMemoryUpdates = @($script:PendingMemoryUpdates)
+            MemoryMatchedCount   = $memoryMatchedMrtCount
+            MemoryTotalMrtCount  = $matchedPairs.Count
+            MemoryDifferenceCount = $memoryDifferenceCount
             ValidationActions    = $ValidationActions
             ActionableLogs       = $actionableLogs
             MappingOk            = $mappingSectionOk
@@ -2804,6 +3465,7 @@ $btnApplyMemoryUpdates.Add_Click({
 
     $affectedFiles = @($updates | Select-Object -ExpandProperty TargetWrapperPath -Unique)
     $affectedMrts  = @($updates | Select-Object -ExpandProperty TargetServiceName -Unique)
+    $approvedBy = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 
     $confirmation = New-Object 'System.Collections.Generic.List[string]'
     $confirmation.Add("PERMISSION REQUIRED")
@@ -2811,6 +3473,7 @@ $btnApplyMemoryUpdates.Add_Click({
     $confirmation.Add("Update existing memory values in wrapper.conf on the Target Server?")
     $confirmation.Add("")
     $confirmation.Add("Target Server : $targetServer")
+    $confirmation.Add("Approved By : $approvedBy")
     $confirmation.Add("MRTs affected : $($affectedMrts.Count)")
     $confirmation.Add("Files affected: $($affectedFiles.Count)")
     $confirmation.Add("Values affected: $($updates.Count)")
@@ -2849,13 +3512,24 @@ $btnApplyMemoryUpdates.Add_Click({
     )
 
     if ($permission -ne [System.Windows.Forms.DialogResult]::Yes) {
+        $statusPill.Text = "[ UPDATE CANCELLED ]"
+        $statusPill.ForeColor = [System.Drawing.Color]::Gold
         $statusText.Text = "Memory update cancelled. No files were modified."
         return
     }
 
     try {
-        $btnApplyMemoryUpdates.Enabled = $false
-        $btnRun.Enabled = $false
+        $controlsToDisable = @(
+            $btnRun,
+            $btnApplyMemoryUpdates,
+            $btnExportHtml,
+            $btnExportTxt,
+            $btnCopySummary,
+            $btnClear
+        )
+        foreach ($control in $controlsToDisable) {
+            $control.Enabled = $false
+        }
         $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
         $statusPill.Text = "[ UPDATING ]"
         $statusPill.ForeColor = [System.Drawing.Color]::Orange
@@ -2869,43 +3543,51 @@ $btnApplyMemoryUpdates.Add_Click({
         $updated = @($updateResults | Where-Object { $_.Status -eq "UPDATED" })
         $skipped = @($updateResults | Where-Object { $_.Status -in @("SKIPPED", "NO CHANGE") })
         $failed  = @($updateResults | Where-Object { $_.Status -eq "FAILED" })
-        $backups = @($updateResults | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.BackupPath) } | Select-Object -ExpandProperty BackupPath -Unique)
 
         $execution = New-Object 'System.Collections.Generic.List[string]'
         $execution.Add("")
         $execution.Add("MEMORY UPDATE EXECUTION")
         $execution.Add(("-" * 84))
+        $execution.Add("Operation          : APPLY MEMORY UPDATES")
         $execution.Add("Target Server      : $targetServer")
+        $execution.Add("Approved By        : $approvedBy")
         $execution.Add("MRTs Processed     : $($affectedMrts.Count)")
         $execution.Add("Properties Updated : $($updated.Count)")
         $execution.Add("Skipped            : $($skipped.Count)")
         $execution.Add("Failed             : $($failed.Count)")
-        $execution.Add("Backups Created    : $($backups.Count)")
         $execution.Add("Services Restarted : 0")
 
         foreach ($result in $updateResults) {
             $execution.Add("")
             $execution.Add("[$($result.Status)] $($result.Application) / $($result.Property)")
             $execution.Add("Before  : $($result.Before)")
-            $execution.Add("After   : $($result.After)")
+            $execution.Add("Verified: $($result.Verified)")
             $execution.Add("Required: $($result.Required)")
-            $execution.Add("File    : $($result.WrapperPath)")
-            if ($result.BackupPath) {
-                $execution.Add("Backup  : $($result.BackupPath)")
+            if ($result.RemoteHost) {
+                $execution.Add("Host    : $($result.RemoteHost)")
             }
+            if ($result.Encoding) {
+                $execution.Add("Encoding: $($result.Encoding)")
+            }
+            $execution.Add("File    : $($result.WrapperPath)")
             $execution.Add("Message : $($result.Message)")
         }
 
         $output.AppendText([Environment]::NewLine + ($execution -join [Environment]::NewLine))
+        Format-ReportRichText -Box $output
 
-        if ($failed.Count -eq 0) {
-            $statusPill.Text = "[ UPDATED ]"
+        if ($updated.Count -gt 0 -and $failed.Count -eq 0 -and $skipped.Count -eq 0) {
+            $statusPill.Text = "[ UPDATE COMPLETED ]"
             $statusPill.ForeColor = [System.Drawing.Color]::LightGreen
-            $statusText.Text = "Memory updates completed. Run Read / Validate again to verify."
-        } else {
-            $statusPill.Text = "[ UPDATE REVIEW REQUIRED ]"
+            $statusText.Text = "All approved memory updates completed and verified. Run Read / Validate again."
+        } elseif ($updated.Count -gt 0 -and ($failed.Count -gt 0 -or $skipped.Count -gt 0)) {
+            $statusPill.Text = "[ PARTIAL UPDATE ]"
             $statusPill.ForeColor = [System.Drawing.Color]::OrangeRed
-            $statusText.Text = "Some memory updates failed. Review the execution results, then run validation again."
+            $statusText.Text = "Some values were updated while others failed or were skipped. Review results and revalidate."
+        } else {
+            $statusPill.Text = "[ UPDATE FAILED ]"
+            $statusPill.ForeColor = [System.Drawing.Color]::Red
+            $statusText.Text = "No approved memory update completed successfully."
         }
     } catch {
         [System.Windows.Forms.MessageBox]::Show(
@@ -2923,6 +3605,10 @@ $btnApplyMemoryUpdates.Add_Click({
         $script:LastReportData = $null
         $btnApplyMemoryUpdates.Enabled = $false
         $btnRun.Enabled = $true
+        $btnExportHtml.Enabled = $true
+        $btnExportTxt.Enabled = $true
+        $btnCopySummary.Enabled = $true
+        $btnClear.Enabled = $true
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
     }
 })
@@ -2970,15 +3656,23 @@ $btnExportHtml.Add_Click({
         }
         $totalDiffs = $data.OnlyOnOld.Count + $data.OnlyOnNew.Count
         $appWarningCount = @($data.ActionableLogs | Select-Object -ExpandProperty AppFolder -Unique).Count
+        $seenActionKeys = New-Object 'System.Collections.Generic.HashSet[string]'
         if ($data.ValidationActions -and $data.ValidationActions.Count -gt 0) {
             foreach ($ma in $data.ValidationActions) {
-                $maBadge = if ($ma.Severity -eq "FAIL") { "<span style='color:#f87171;font-weight:800;'>[FAIL]</span>" } else { "<span style='color:#fbbf24;font-weight:800;'>[WARN]</span>" }
-                $actionItems += "$maBadge $($ma.Item) &rarr; $($ma.Action)"
+                $maKey = "$($ma.Severity)|$($ma.Item)|$($ma.Action)"
+                if ($seenActionKeys.Add($maKey)) {
+                    $maBadge = if ($ma.Severity -eq "FAIL") { "<span style='color:#f87171;font-weight:800;'>[FAIL]</span>" } else { "<span style='color:#fbbf24;font-weight:800;'>[WARN]</span>" }
+                    $actionItems += "$maBadge $($ma.Item) &rarr; $($ma.Action)"
+                }
             }
         }
         if ($data.FixRecommendations -and @($data.FixRecommendations).Count -gt 0) {
             foreach ($fix in $data.FixRecommendations) {
-                $actionItems += "<span style='color:#f87171;'>Wrapper review required: $($fix.Application) / $($fix.Property) Target='$($fix.NewValue)' Required='$($fix.Required)'</span>"
+                if ($fix.Property -in @("Temp Folder", "Temp Root Folder", "Folder", "Subfolders: JConn_CPS")) { continue }
+                $fixKey = "FIX|$($fix.Application)|$($fix.Property)|$($fix.NewValue)|$($fix.Required)"
+                if ($seenActionKeys.Add($fixKey)) {
+                    $actionItems += "<span style='color:#f87171;'>Wrapper review required: $($fix.Application) / $($fix.Property) Target='$($fix.NewValue)' Required='$($fix.Required)'</span>"
+                }
             }
         }
         if ($data.SingleServerMode) {
@@ -2986,7 +3680,13 @@ $btnExportHtml.Add_Click({
                 $actionItems += "<span style='color:#38bdf8;'>&#8505; Comparison not applicable in single-server mode</span>"
             }
         } elseif ($totalDiffs -gt 0 -and $data.RequiredMissingOnNew.Count -gt 0) {
-            $actionItems += "Resolve missing baseline components on Target Server: $($data.RequiredMissingOnNew -join ', ')"
+            $uncoveredMissing = @($data.RequiredMissingOnNew | Where-Object {
+                $itemName = $_
+                -not ($data.ValidationActions | Where-Object { $itemName -like "*$($_.Item)*" -or $_.Item -like "*$itemName*" -or ($itemName -eq "Subfolders: JConn_CPS" -and $_.Item -eq "JConn_CPS Subfolders") })
+            })
+            if ($uncoveredMissing.Count -gt 0) {
+                $actionItems += "Resolve missing baseline components on Target Server: $($uncoveredMissing -join ', ')"
+            }
         } elseif ((-not $data.ValidationActions -or $data.ValidationActions.Count -eq 0) -and (-not $data.FixRecommendations -or @($data.FixRecommendations).Count -eq 0)) {
             $actionItems += "<span style='color:#34d399;'>&check; No environment differences detected</span>"
         }
@@ -3000,9 +3700,9 @@ $btnExportHtml.Add_Click({
                 $isListening = ($listeningSet -contains $port)
                 $portLabel = if ($port -gt 0) { "PORT $port" } else { "UNKNOWN PORT" }
                 if ($isListening) {
-                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row listening'><span class='amq-env ae-qa'>ACTIVE PORT $port</span><span class='amq-url-text'>$u</span><span class='amq-status-tag'><span class='live-dot'></span> LISTENING</span></a>"
+                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row listening'><span class='amq-env ae-qa'>PORT $port</span><span class='amq-url-text' title='$u'>$u</span><span class='amq-status-tag'><span class='live-dot'></span> LISTENING</span></a>"
                 } else {
-                    $amqRowsHtml += "<a href='$u' target='_blank' class='amq-row'><span class='amq-env ae-dev'>$portLabel</span><span class='amq-url-text'>$u</span></a>"
+                    $amqRowsHtml += "<div class='amq-row amq-disabled'><span class='amq-env ae-dev'>$portLabel</span><span class='amq-url-text'>Not Listening</span></div>"
                 }
             }
         } else {
@@ -3073,8 +3773,27 @@ $btnExportHtml.Add_Click({
         $svcHeatClass  = if ($data.SvcOk) { "heat-pass" } else { "heat-fail" }
         $svcHeatIcon   = if ($data.SvcOk) { "&#10003;" } else { "&#10007;" }
         $svcHeatText   = "$($data.NewData.Applications.Count) / $($data.NewData.Applications.Count) Running"
+        $memHeatClass  = if ($data.SingleServerMode -or $data.MemoryDifferenceCount -eq 0) { "heat-pass" } else { "heat-fail" }
+        $memHeatIcon   = if ($data.SingleServerMode -or $data.MemoryDifferenceCount -eq 0) { "&#10003;" } else { "&#10007;" }
+        $memHeatText   = if ($data.SingleServerMode) { "Captured" } else { "$($data.MemoryMatchedCount) / $($data.MemoryTotalMrtCount) Matched" }
         $dirHeatClass  = if ($data.FolderOk) { "heat-pass" } else { "heat-fail" }
         $dirHeatIcon   = if ($data.FolderOk) { "&#10003;" } else { "&#10007;" }
+        $dirHeatText   = if ($data.SingleServerMode) {
+            "$($data.NewData.Applications.Count) Runtimes Checked"
+        } elseif ($data.FolderOk) {
+            "All Present"
+        } else {
+            $tempMissingCount = @($data.ValidationActions | Where-Object { $_.Item -match 'Temp Folder' }).Count
+            $hasCpsIssue = (@($data.ValidationActions | Where-Object { $_.Item -match 'JConn_CPS' }).Count -gt 0)
+            $buildItemCount = @($data.ValidationActions | Where-Object { $_.Item -match 'JConn_CPS|Temp|Folder' }).Count
+            if ($hasCpsIssue -and $tempMissingCount -gt 0) {
+                "JConn_CPS + $tempMissingCount Temp Missing"
+            } elseif ($buildItemCount -gt 0) {
+                "$buildItemCount Build Item(s) Missing"
+            } else {
+                "Differences Found"
+            }
+        }
         $envHeatClass  = if ($data.EnvOk) { "heat-pass" } else { "heat-warn" }
         $envHeatIcon   = if ($data.EnvOk) { "&#10003;" } else { "!" }
         $wrapHeatClass = if ($data.WrapperOk) { "heat-pass" } else { "heat-fail" }
@@ -3095,14 +3814,36 @@ $btnExportHtml.Add_Click({
         $safeFullText = $safeFullText -replace '\[INFO\]', '<span class="badge b-run">INFO</span>'
         $safeFullText = $safeFullText -replace '\[OK\]', '<span class="p-pass">OK</span>'
 
-        # Generate Action Checklist HTML
+        # Generate Action Checklist HTML with severity classification
         $actionItemsHtml = ""
+        $chkAllCount = 0
+        $chkFailCount = 0
+        $chkWarnCount = 0
+        $chkPassCount = 0
         foreach ($ai in $actionItems) {
-            $actionItemsHtml += "<div class='check-item'><span class='check-icon' style='color:#94a3b8;'>&#8226;</span><span>$ai</span></div>"
+            $chkAllCount++
+            $sev = "info"
+            $iconHtml = "<span class='check-icon' style='background:#0c4a6e;color:#38bdf8;border-color:#0284c7;'>i</span>"
+            if ($ai -match '\[FAIL\]|Wrapper review required:|Resolve missing baseline|Review wrapper\.conf') {
+                $sev = "fail"
+                $chkFailCount++
+                $iconHtml = "<span class='check-icon' style='background:#450a0a;color:#f87171;border-color:#b91c1c;'>&#10007;</span>"
+            } elseif ($ai -match '\[WARN\]|Review <strong>') {
+                $sev = "warn"
+                $chkWarnCount++
+                $iconHtml = "<span class='check-icon' style='background:#451a03;color:#fbbf24;border-color:#b45309;'>!</span>"
+            } elseif ($ai -match '&check;') {
+                $sev = "pass"
+                $chkPassCount++
+                $iconHtml = "<span class='check-icon'>&#10003;</span>"
+            }
+            $actionItemsHtml += "<div class='check-item sev-$sev' data-sev='$sev'>$iconHtml<span>$ai</span></div>"
         }
 
         # Generate Interactive Wrapper Config Cards HTML
-        $wrapCardsHtml = "<div class='wrapper-grid'>"
+        $wrapIssuesCardCount = 0
+        $wrapMemMismatchCardCount = 0
+        $wrapCardsBodyHtml = ""
         foreach ($pair in $data.MatchedPairs) {
             $pubApp = $pair.NewApp
             $pu = Parse-WrapperConf -Content $pubApp.WrapperLines
@@ -3113,59 +3854,160 @@ $btnExportHtml.Add_Click({
             $svcSubColor = if ($isSvc) { "color:#a7f3d0;" } else { "" }
 
             $cardIssues = @()
+            $hasMemDiff = $false
+            $memDiffRow = $false
+            $metaDiffRow = $false
+            $memMissingOnTarget = $false
+            $oldPu = $null
+
             if (-not $data.SingleServerMode) {
                 if ($pair.OldApp) {
                     $oldPu = Parse-WrapperConf -Content $pair.OldApp.WrapperLines
+                    foreach ($key in $script:WrapperPropertyKeys) {
+                        $v1 = [string]$oldPu[$key]
+                        $v2 = [string]$pu[$key]
+                        $isFail = $false
+
+                        if ($key -eq "CpsHost") {
+                            $oPresent = ($v1 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v1))
+                            $nPresent = ($v2 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v2))
+                            if (($oPresent -and -not $nPresent) -or ($oPresent -and $v1 -ne $v2)) { $isFail = $true }
+                        } elseif ($key -eq "CpsUseLocalFiles") {
+                            $oPresent = ($v1 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v1))
+                            $nPresent = ($v2 -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($v2))
+                            if (($oPresent -and -not $nPresent) -or ($nPresent -and $v2 -ine "false") -or ($oPresent -and $v1 -ine $v2)) { $isFail = $true }
+                        } else {
+                            if ($v1 -ne $v2) { $isFail = $true }
+                        }
+
+                        if ($isFail) {
+                            $v1Enc = [System.Net.WebUtility]::HtmlEncode($v1)
+                            $v2Enc = [System.Net.WebUtility]::HtmlEncode($v2)
+                            $cardIssues += "${key}: $v1Enc &rarr; $v2Enc"
+                            if ($key -in @("InitMemory", "MaxMemory")) {
+                                $hasMemDiff = $true
+                                $memDiffRow = $true
+                                if ($v2 -in @("Missing", "Not Configured") -or [string]::IsNullOrWhiteSpace($v2)) { $memMissingOnTarget = $true }
+                            } elseif ($key -in @("MetaspaceSize", "MaxMetaspaceSize")) {
+                                $hasMemDiff = $true
+                                $metaDiffRow = $true
+                                if ($v2 -in @("Missing", "Not Configured") -or [string]::IsNullOrWhiteSpace($v2)) { $memMissingOnTarget = $true }
+                            }
+                        }
+                    }
+
+                    $oTmp = ($oldPu.JavaTmpDir -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($oldPu.JavaTmpDir))
+                    $nTmp = ($pu.JavaTmpDir -notin @("Missing", "Not Configured") -and -not [string]::IsNullOrWhiteSpace($pu.JavaTmpDir))
+                    if ($oTmp -and -not $nTmp) {
+                        $cardIssues += "JavaTmpDir: Configured &rarr; Missing"
+                    }
+
                     if ($isSvc) {
                         $oldDep = $oldPu.MuleDeployApplications
                         $newDep = $pu.MuleDeployApplications
                         $oldDepSet = ($oldDep -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($oldDep))
                         $newDepSet = ($newDep -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($newDep))
                         if ($oldDepSet -and (-not $newDepSet -or $oldDep -ine $newDep)) {
-                            $cardIssues += "MuleDeployApplications Mismatch: Reference ($oldDep) vs Target ($newDep)"
+                            $cardIssues += "MuleDeployApplications: $([System.Net.WebUtility]::HtmlEncode([string]$oldDep)) &rarr; $([System.Net.WebUtility]::HtmlEncode([string]$newDep))"
                         }
-                    }
-                    if ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -in @('Missing', 'Not Configured')) {
-                        $cardIssues += "CPS Host Present on Reference Server but Missing on Target Server"
-                    } elseif ($oldPu.CpsHost -notin @('Missing', 'Not Configured') -and $pu.CpsHost -ne $oldPu.CpsHost) {
-                        $cardIssues += "CPS Host Mismatch: Reference ($($oldPu.CpsHost)) vs Target ($($pu.CpsHost))"
-                    }
-                    if ($oldPu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -in @('Missing', 'Not Configured')) {
-                        $cardIssues += "CPS useLocalFiles Present on Reference Server but Missing on Target Server"
-                    } elseif ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine "false") {
-                        $cardIssues += "CPS useLocalFiles Policy Violation: Expected false, Found $($pu.CpsUseLocalFiles)"
-                    } elseif ($oldPu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine $oldPu.CpsUseLocalFiles) {
-                        $cardIssues += "CPS useLocalFiles Mismatch: Reference ($($oldPu.CpsUseLocalFiles)) vs Target ($($pu.CpsUseLocalFiles))"
                     }
                 } else {
                     if ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and $pu.CpsUseLocalFiles -ine "false") {
-                        $cardIssues += "CPS useLocalFiles Policy Violation: Expected false, Found $($pu.CpsUseLocalFiles)"
+                        $cardIssues += "CpsUseLocalFiles: Policy Violation (Expected false, Found $([System.Net.WebUtility]::HtmlEncode([string]$pu.CpsUseLocalFiles)))"
                     }
                 }
             }
+
+            $hasCardFixes = (@($data.FixRecommendations | Where-Object { $_.Application -eq $pair.Key }).Count -gt 0)
+            $hasCardIssues = ($cardIssues.Count -gt 0 -or $hasCardFixes)
+            if ($hasCardIssues) { $wrapIssuesCardCount++ }
+            if ($hasMemDiff) { $wrapMemMismatchCardCount++ }
+
             $issueAlertHtml = ""
             if ($cardIssues.Count -gt 0) {
-                $issueList = ($cardIssues | ForEach-Object { "&bull; $_" }) -join "<br>"
-                $issueAlertHtml = "<div style='background:rgba(239,68,68,0.18);border:1px solid rgba(239,68,68,0.4);border-radius:6px;padding:8px 12px;margin:10px 12px 6px 12px;color:#fca5a5;font-size:12px;'><strong style='color:#ef4444;'>Issues Found:</strong><br>$issueList</div>"
+                $previewLimit = 5
+                $previewIssues = @($cardIssues | Select-Object -First $previewLimit)
+                $issueList = ($previewIssues | ForEach-Object { "&bull; $_" }) -join "<br>"
+                if ($cardIssues.Count -gt $previewLimit) {
+                    $extraCount = $cardIssues.Count - $previewLimit
+                    $issueList += "<br><span style='color:#fca5a5;font-style:italic;'>+$extraCount additional difference(s)</span>"
+                }
+                $issueAlertHtml = "<div style='background:rgba(239,68,68,0.18);border:1px solid rgba(239,68,68,0.4);border-radius:6px;padding:8px 12px;margin:10px 12px 6px 12px;color:#fca5a5;font-size:12px;'><strong style='color:#ef4444;'>Issues Found: $($cardIssues.Count)</strong><br>$issueList</div>"
             }
-            
-            $wrapCardsHtml += "<div class='$cardClass'>"
-            $wrapCardsHtml += "  <div class='wrap-card-header' style='$headerBg'>"
-            $wrapCardsHtml += "    <span class='wrap-card-title' style='$headerColor'>$($pair.Key)</span>"
-            $wrapCardsHtml += "    <span class='wrap-card-svc' style='$svcSubColor'>$($pubApp.ServiceName)</span>"
-            $wrapCardsHtml += "  </div>"
+
+            $cardBadgeHtml = if ($data.SingleServerMode) {
+                "<span class='badge b-run'>CAPTURED</span>"
+            } elseif ($hasCardIssues) {
+                "<span class='badge b-fail'>FAIL</span>"
+            } else {
+                "<span class='badge b-pass'>PASS</span>"
+            }
+            $manualTagHtml = if ($pair.IsManual) { " <span class='tag-manual' style='margin-left:6px;'>Manual</span>" } else { "" }
+            $searchAttr = [System.Net.WebUtility]::HtmlEncode(("$($pair.Key) $($pubApp.ServiceName)").ToLowerInvariant())
+            $issuesAttr = if ($hasCardIssues) { "true" } else { "false" }
+            $memAttr = if ($hasMemDiff) { "true" } else { "false" }
+
+            $wrapCardsBodyHtml += "<div class='$cardClass' data-issues='$issuesAttr' data-memory='$memAttr' data-name='$searchAttr'>"
+            $wrapCardsBodyHtml += "  <div class='wrap-card-header' style='$headerBg'>"
+            $wrapCardsBodyHtml += "    <div><span class='wrap-card-title' style='$headerColor'>$($pair.Key)</span>$manualTagHtml</div>"
+            $wrapCardsBodyHtml += "    <div style='display:flex;align-items:center;gap:8px;'><span class='wrap-card-svc' style='$svcSubColor'>$($pubApp.ServiceName)</span>$cardBadgeHtml</div>"
+            $wrapCardsBodyHtml += "  </div>"
             if ($issueAlertHtml) {
-                $wrapCardsHtml += "  $issueAlertHtml"
+                $wrapCardsBodyHtml += "  $issueAlertHtml"
             }
-            $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Memory (Init / Max)</span><span class='wrap-prop-val'>$($pu.InitMemory) / $($pu.MaxMemory) MB</span></div>"
-            $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Metaspace (Init / Max)</span><span class='wrap-prop-val'>$($pu.MetaspaceSize) / $($pu.MaxMetaspaceSize)</span></div>"
-            $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JMX &amp; RMI Port</span><span class='wrap-prop-val'>$($pu.JmxPort) / $($pu.RmiPort)</span></div>"
-            if ($isSvc) {
-                $deploySet = ($pu.MuleDeployApplications -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.MuleDeployApplications))
-                if ($data.SingleServerMode) {
-                    $deploySt = if ($deploySet) { "<span style='color:#34d399;'>$($pu.MuleDeployApplications) [PASS]</span>" } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
+            $memRowClass = if ($memDiffRow) { "wrap-prop-row diff-row" } else { "wrap-prop-row" }
+            $metaRowClass = if ($metaDiffRow) { "wrap-prop-row diff-row" } else { "wrap-prop-row" }
+
+            $memTagHtml = ""
+            $metaTagHtml = ""
+            if (-not $data.SingleServerMode) {
+                if ($memDiffRow) {
+                    $memTargetMissing = ($pu.InitMemory -in @("Missing", "Not Configured") -or $pu.MaxMemory -in @("Missing", "Not Configured"))
+                    $memTagHtml = if ($memTargetMissing) { " <span class='tag-manual'>Manual Review</span>" } else { " <span class='tag-auto'>Auto-Updatable</span>" }
                 } else {
-                    $oldDepVal = if ($pair.OldApp) { (Parse-WrapperConf -Content $pair.OldApp.WrapperLines).MuleDeployApplications } else { "Not Configured" }
+                    $memTagHtml = " <span class='tag-pass'>Memory Matched</span>"
+                }
+                if ($metaDiffRow) {
+                    $metaTargetMissing = ($pu.MetaspaceSize -in @("Missing", "Not Configured") -or $pu.MaxMetaspaceSize -in @("Missing", "Not Configured"))
+                    $metaTagHtml = if ($metaTargetMissing) { " <span class='tag-manual'>Manual Review</span>" } else { " <span class='tag-auto'>Auto-Updatable</span>" }
+                } else {
+                    $metaTagHtml = " <span class='tag-pass'>Memory Matched</span>"
+                }
+            }
+
+            $wrapCardsBodyHtml += "  <div class='$memRowClass'><span class='wrap-prop-name'>Memory (Init / Max)$memTagHtml</span><span class='wrap-prop-val'>$($pu.InitMemory) / $($pu.MaxMemory) MB</span></div>"
+            $wrapCardsBodyHtml += "  <div class='$metaRowClass'><span class='wrap-prop-name'>Metaspace (Init / Max)$metaTagHtml</span><span class='wrap-prop-val'>$($pu.MetaspaceSize) / $($pu.MaxMetaspaceSize)</span></div>"
+
+            if ($data.SingleServerMode) {
+                $wrapCardsBodyHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JMX &amp; RMI Port</span><span class='wrap-prop-val'>$($pu.JmxPort) / $($pu.RmiPort)</span></div>"
+                if ($isSvc) {
+                    $deploySet = ($pu.MuleDeployApplications -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.MuleDeployApplications))
+                    $deploySt = if ($deploySet) { "<span style='color:#34d399;'>$($pu.MuleDeployApplications) [PASS]</span>" } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
+                    $wrapCardsBodyHtml += "  <div class='wrap-prop-row' style='background:rgba(16,185,129,0.15);'><span class='wrap-prop-name' style='color:#34d399;font-weight:800;'>MuleDeployApplications</span><span class='wrap-prop-val'>$deploySt</span></div>"
+                }
+                $jmxCardVal = if ($pubApp.JmxListening) { "<span style='color:#34d399;'>Listening [PASS]</span>" } else { "<span style='color:#fbbf24;'>Not Listening [WARNING]</span>" }
+                $wrapCardsBodyHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JMX Listener</span><span class='wrap-prop-val'>$jmxCardVal</span></div>"
+                $wrapCardsBodyHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Oracle JDBC Compliant</span><span class='wrap-prop-val'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.OracleJdbcCompliance))</span></div>"
+                $tmpStatus = if ($pu.JavaTmpDir -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.JavaTmpDir)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.JavaTmpDir) } else { "<span style='color:#38bdf8;'>Not Set [INFO]</span>" }
+                $wrapCardsBodyHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JavaTmpDir</span><span class='wrap-prop-val'>$tmpStatus</span></div>"
+                $cpsHostStatus = if ($pu.CpsHost -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsHost)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.CpsHost) } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
+                $wrapCardsBodyHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS Host</span><span class='wrap-prop-val'>$cpsHostStatus</span></div>"
+                $cpsFilesStatus = if ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsUseLocalFiles)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.CpsUseLocalFiles) } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
+                $wrapCardsBodyHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS useLocalFiles</span><span class='wrap-prop-val'>$cpsFilesStatus</span></div>"
+            } else {
+                # Compare Reference vs Target accurately for every wrapper property group
+                $jmxMatch = ($oldPu -and $oldPu.JmxRemote -eq $pu.JmxRemote -and $oldPu.JmxPort -eq $pu.JmxPort -and $oldPu.JmxAuth -eq $pu.JmxAuth -and $oldPu.JmxSsl -eq $pu.JmxSsl -and $oldPu.RmiPort -eq $pu.RmiPort)
+                $jmxValHtml = if ($jmxMatch) {
+                    "<span style='color:#34d399;'>$($pu.JmxPort) / $($pu.RmiPort) [PASS]</span>"
+                } else {
+                    "<span style='color:#f87171;'>Ref: $($oldPu.JmxPort)/$($oldPu.RmiPort) | Tgt: $($pu.JmxPort)/$($pu.RmiPort) [FAIL]</span>"
+                }
+                $jmxRowClass = if ($jmxMatch) { "wrap-prop-row" } else { "wrap-prop-row diff-row" }
+                $wrapCardsBodyHtml += "  <div class='$jmxRowClass'><span class='wrap-prop-name'>JMX &amp; RMI Port</span><span class='wrap-prop-val'>$jmxValHtml</span></div>"
+
+                if ($isSvc) {
+                    $deploySet = ($pu.MuleDeployApplications -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.MuleDeployApplications))
+                    $oldDepVal = if ($oldPu) { $oldPu.MuleDeployApplications } else { "Not Configured" }
                     $oldDepSet = ($oldDepVal -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($oldDepVal))
                     if ($oldDepSet -and $deploySet -and $oldDepVal -ieq $pu.MuleDeployApplications) {
                         $deploySt = "<span style='color:#34d399;'>$($pu.MuleDeployApplications) [PASS]</span>"
@@ -3176,31 +4018,89 @@ $btnExportHtml.Add_Click({
                     } else {
                         $deploySt = "<span style='color:#f87171;'>$($pu.MuleDeployApplications) [FAIL]</span>"
                     }
+                    $wrapCardsBodyHtml += "  <div class='wrap-prop-row' style='background:rgba(16,185,129,0.15);'><span class='wrap-prop-name' style='color:#34d399;font-weight:800;'>MuleDeployApplications</span><span class='wrap-prop-val'>$deploySt</span></div>"
                 }
-                $wrapCardsHtml += "  <div class='wrap-prop-row' style='background:rgba(16,185,129,0.15);'><span class='wrap-prop-name' style='color:#34d399;font-weight:800;'>MuleDeployApplications</span><span class='wrap-prop-val'>$deploySt</span></div>"
+
+                $oracleMatch = ($oldPu -and $oldPu.OracleJdbcCompliance -eq $pu.OracleJdbcCompliance)
+                $oracleHtml = if ($oracleMatch) {
+                    "<span style='color:#34d399;'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.OracleJdbcCompliance)) [PASS]</span>"
+                } else {
+                    "<span style='color:#f87171;'>Ref: $([System.Net.WebUtility]::HtmlEncode([string]$oldPu.OracleJdbcCompliance)) | Tgt: $([System.Net.WebUtility]::HtmlEncode([string]$pu.OracleJdbcCompliance)) [FAIL]</span>"
+                }
+                $oracleRowClass = if ($oracleMatch) { "wrap-prop-row" } else { "wrap-prop-row diff-row" }
+                $wrapCardsBodyHtml += "  <div class='$oracleRowClass'><span class='wrap-prop-name'>Oracle JDBC Compliant</span><span class='wrap-prop-val'>$oracleHtml</span></div>"
+
+                $oTmp = ($oldPu -and $oldPu.JavaTmpDir -notin @('Missing','Not Configured') -and -not [string]::IsNullOrWhiteSpace($oldPu.JavaTmpDir))
+                $nTmp = ($pu.JavaTmpDir -notin @('Missing','Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.JavaTmpDir))
+                $tmpRowClass = "wrap-prop-row"
+                if ($oTmp -and $nTmp) {
+                    $tmpStatus = "<span style='color:#34d399;'>Configured [PASS]</span>"
+                } elseif (-not $oTmp -and -not $nTmp) {
+                    $tmpStatus = "<span style='color:#34d399;'>Not Set (Matched) [PASS]</span>"
+                } elseif ($oTmp -and -not $nTmp) {
+                    $tmpStatus = "<span style='color:#f87171;'>Ref: Configured | Tgt: Missing [FAIL]</span>"
+                    $tmpRowClass = "wrap-prop-row diff-row"
+                } else {
+                    $tmpStatus = "<span style='color:#38bdf8;'>Target Only [INFO]</span>"
+                }
+                $wrapCardsBodyHtml += "  <div class='$tmpRowClass'><span class='wrap-prop-name'>JavaTmpDir</span><span class='wrap-prop-val'>$tmpStatus</span></div>"
+
+                $oCpsHostPresent = ($oldPu -and $oldPu.CpsHost -notin @('Missing','Not Configured') -and -not [string]::IsNullOrWhiteSpace($oldPu.CpsHost))
+                $nCpsHostPresent = ($pu.CpsHost -notin @('Missing','Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsHost))
+                $cpsHostRowClass = "wrap-prop-row"
+                if (-not $oCpsHostPresent -and -not $nCpsHostPresent) {
+                    $cpsHostStatus = "<span style='color:#34d399;'>Not Configured [PASS]</span>"
+                } elseif ($oCpsHostPresent -and $nCpsHostPresent -and $oldPu.CpsHost -eq $pu.CpsHost) {
+                    $cpsHostStatus = "<span style='color:#34d399;'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.CpsHost)) [PASS]</span>"
+                } elseif (-not $oCpsHostPresent -and $nCpsHostPresent) {
+                    $cpsHostStatus = "<span style='color:#38bdf8;'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.CpsHost)) [INFO]</span>"
+                } else {
+                    $cpsHostStatus = "<span style='color:#f87171;'>Ref: $([System.Net.WebUtility]::HtmlEncode([string]$oldPu.CpsHost)) | Tgt: $([System.Net.WebUtility]::HtmlEncode([string]$pu.CpsHost)) [FAIL]</span>"
+                    $cpsHostRowClass = "wrap-prop-row diff-row"
+                }
+                $wrapCardsBodyHtml += "  <div class='$cpsHostRowClass'><span class='wrap-prop-name'>CPS Host</span><span class='wrap-prop-val'>$cpsHostStatus</span></div>"
+
+                $oCpsLocalPresent = ($oldPu -and $oldPu.CpsUseLocalFiles -notin @('Missing','Not Configured') -and -not [string]::IsNullOrWhiteSpace($oldPu.CpsUseLocalFiles))
+                $nCpsLocalPresent = ($pu.CpsUseLocalFiles -notin @('Missing','Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsUseLocalFiles))
+                $cpsFilesRowClass = "wrap-prop-row"
+                if (-not $oCpsLocalPresent -and -not $nCpsLocalPresent) {
+                    $cpsFilesStatus = "<span style='color:#34d399;'>Not Configured [PASS]</span>"
+                } elseif (($oCpsLocalPresent -and -not $nCpsLocalPresent) -or ($nCpsLocalPresent -and $pu.CpsUseLocalFiles -ine 'false') -or ($oCpsLocalPresent -and $pu.CpsUseLocalFiles -ine $oldPu.CpsUseLocalFiles)) {
+                    $cpsFilesStatus = "<span style='color:#f87171;'>Ref: $([System.Net.WebUtility]::HtmlEncode([string]$oldPu.CpsUseLocalFiles)) | Tgt: $([System.Net.WebUtility]::HtmlEncode([string]$pu.CpsUseLocalFiles)) [FAIL]</span>"
+                    $cpsFilesRowClass = "wrap-prop-row diff-row"
+                } elseif (-not $oCpsLocalPresent -and $nCpsLocalPresent) {
+                    $cpsFilesStatus = "<span style='color:#38bdf8;'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.CpsUseLocalFiles)) [INFO]</span>"
+                } else {
+                    $cpsFilesStatus = "<span style='color:#34d399;'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.CpsUseLocalFiles)) [PASS]</span>"
+                }
+                $wrapCardsBodyHtml += "  <div class='$cpsFilesRowClass'><span class='wrap-prop-name'>CPS useLocalFiles</span><span class='wrap-prop-val'>$cpsFilesStatus</span></div>"
+
+                $wrapStdMatch = ($oldPu -and $oldPu.WrapperLogFile -eq $pu.WrapperLogFile -and $oldPu.HonourReservedProperties -eq $pu.HonourReservedProperties -and $oldPu.GcLogPath -eq $pu.GcLogPath)
+                $wrapStdHtml = if ($wrapStdMatch) {
+                    "<span style='color:#34d399;'>Matched [PASS]</span>"
+                } else {
+                    $stdDiffs = @()
+                    if ($oldPu.WrapperLogFile -ne $pu.WrapperLogFile) { $stdDiffs += "Logfile" }
+                    if ($oldPu.HonourReservedProperties -ne $pu.HonourReservedProperties) { $stdDiffs += "HonourReserved" }
+                    if ($oldPu.GcLogPath -ne $pu.GcLogPath) { $stdDiffs += "GcLogPath" }
+                    "<span style='color:#f87171;'>Mismatch: $($stdDiffs -join ', ') [FAIL]</span>"
+                }
+                $wrapStdRowClass = if ($wrapStdMatch) { "wrap-prop-row" } else { "wrap-prop-row diff-row" }
+                $wrapCardsBodyHtml += "  <div class='$wrapStdRowClass'><span class='wrap-prop-name'>Wrapper / GC / HonourReserved</span><span class='wrap-prop-val'>$wrapStdHtml</span></div>"
             }
-            if ($data.SingleServerMode) {
-                $jmxCardVal = if ($pubApp.JmxListening) { "<span style='color:#34d399;'>Listening [PASS]</span>" } else { "<span style='color:#fbbf24;'>Not Listening [WARNING]</span>" }
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JMX Listener</span><span class='wrap-prop-val'>$jmxCardVal</span></div>"
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Oracle JDBC Compliant</span><span class='wrap-prop-val'>$([System.Net.WebUtility]::HtmlEncode([string]$pu.OracleJdbcCompliance))</span></div>"
-                $tmpStatus = if ($pu.JavaTmpDir -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.JavaTmpDir)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.JavaTmpDir) } else { "<span style='color:#38bdf8;'>Not Set [INFO]</span>" }
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JavaTmpDir</span><span class='wrap-prop-val'>$tmpStatus</span></div>"
-                $cpsHostStatus = if ($pu.CpsHost -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsHost)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.CpsHost) } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS Host</span><span class='wrap-prop-val'>$cpsHostStatus</span></div>"
-                $cpsFilesStatus = if ($pu.CpsUseLocalFiles -notin @('Missing', 'Not Configured') -and -not [string]::IsNullOrWhiteSpace($pu.CpsUseLocalFiles)) { [System.Net.WebUtility]::HtmlEncode([string]$pu.CpsUseLocalFiles) } else { "<span style='color:#38bdf8;'>Not Configured [INFO]</span>" }
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS useLocalFiles</span><span class='wrap-prop-val'>$cpsFilesStatus</span></div>"
-            } else {
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>Oracle JDBC Compliant</span><span class='wrap-prop-val' style='color:#34d399;'>$($pu.OracleJdbcCompliance) [PASS]</span></div>"
-                $tmpStatus = if ($pu.JavaTmpDir -notin @('Missing','Not Configured')) { "<span style='color:#34d399;'>Configured [PASS]</span>" } else { "Not Set (Matched)" }
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>JavaTmpDir</span><span class='wrap-prop-val'>$tmpStatus</span></div>"
-                $cpsHostStatus = if ($pu.CpsHost -notin @('Missing','Not Configured')) { "<span style='color:#34d399;'>$($pu.CpsHost)</span>" } else { "Not Configured" }
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS Host</span><span class='wrap-prop-val'>$cpsHostStatus</span></div>"
-                $cpsFilesStatus = if ($pu.CpsUseLocalFiles -ieq 'false') { "<span style='color:#34d399;'>$($pu.CpsUseLocalFiles) [PASS]</span>" } elseif ($pu.CpsUseLocalFiles -notin @('Missing','Not Configured')) { "<span style='color:#f87171;'>$($pu.CpsUseLocalFiles) [FAIL]</span>" } else { "Not Configured" }
-                $wrapCardsHtml += "  <div class='wrap-prop-row'><span class='wrap-prop-name'>CPS useLocalFiles</span><span class='wrap-prop-val'>$cpsFilesStatus</span></div>"
-            }
-            $wrapCardsHtml += "</div>"
+            $wrapCardsBodyHtml += "</div>"
         }
-        $wrapCardsHtml += "</div>"
+        $wrapFilterBarHtml = @"
+        <div class='tab-toolbar'>
+          <div class='filter-pills'>
+            <button class='filter-pill active' type='button' onclick="filterWrapperCards('all', this)">All MRTs ($($data.MatchedPairs.Count))</button>
+            <button class='filter-pill' type='button' onclick="filterWrapperCards('issues', this)">Issues Only ($wrapIssuesCardCount)</button>
+            <button class='filter-pill' type='button' onclick="filterWrapperCards('memory', this)">Memory Mismatch ($wrapMemMismatchCardCount)</button>
+          </div>
+          <input class='search-input' type='text' id='wrapperSearch' placeholder='Search MRT name...' oninput='filterWrapperSearch(this.value)'>
+        </div>
+"@
+        $wrapCardsHtml = "$wrapFilterBarHtml<div class='wrapper-grid' id='wrapperGrid'>$wrapCardsBodyHtml</div>"
 
         # Summary strip for Logs Tab
         $logAppListHtml = ""
@@ -3248,6 +4148,9 @@ $btnExportHtml.Add_Click({
         $actList = @($data.ValidationActions)
         $remCount = $fixList.Count + $actList.Count
         $fixRowsHtml = ""
+        $remAutoCount = 0
+        $remManualCount = 0
+        $remBuildCount = 0
         if ($fixList.Count -gt 0) {
             foreach ($fx in $fixList) {
                 $appEnc = [System.Net.WebUtility]::HtmlEncode([string]$fx.Application)
@@ -3264,10 +4167,23 @@ $btnExportHtml.Add_Click({
                     $slEnc = [System.Net.WebUtility]::HtmlEncode([string]$fx.SourceLine)
                     $extraMeta += "<div style='font-size:11px;color:#9ca3af;margin-top:2px;'>Source: <span class='cell-mono'>$slEnc</span></div>"
                 }
-                $fixRowsHtml += "<tr><td style='font-weight:700;'>$appEnc</td><td class='cell-mono'>$propEnc$extraMeta</td><td style='color:#34d399;'>$oldEnc</td><td style='color:#f87171;'>$newEnc</td><td style='color:#fde68a;font-weight:700;'>$reqEnc</td></tr>"
+                $catKey = "manual"
+                $catBadge = "<span class='tag-manual'>Manual Wrapper</span>"
+                if ($fx.Property -in $script:WritableWrapperProperties) {
+                    $catKey = "auto"
+                    $catBadge = "<span class='tag-auto'>Auto-Updatable</span>"
+                    $remAutoCount++
+                } elseif ($fx.Property -in @("Temp Folder", "Temp Root Folder", "Folder", "Subfolders: JConn_CPS", "ActiveMQ")) {
+                    $catKey = "build"
+                    $catBadge = "<span class='tag-build'>Environment Build</span>"
+                    $remBuildCount++
+                } else {
+                    $remManualCount++
+                }
+                $fixRowsHtml += "<tr data-cat='$catKey'><td>$catBadge</td><td style='font-weight:700;'>$appEnc</td><td class='cell-mono'>$propEnc$extraMeta</td><td style='color:#34d399;'>$oldEnc</td><td style='color:#f87171;'>$newEnc</td><td style='color:#fde68a;font-weight:700;'>$reqEnc</td></tr>"
             }
         } else {
-            $fixRowsHtml = "<tr><td colspan='5' style='text-align:center;color:#34d399;padding:14px;'>No property or folder changes required on New Server.</td></tr>"
+            $fixRowsHtml = "<tr><td colspan='6' style='text-align:center;color:#34d399;padding:14px;'>No property or folder changes required on New Server.</td></tr>"
         }
 
         $actRowsHtml = ""
@@ -3294,9 +4210,18 @@ $btnExportHtml.Add_Click({
           </table>
         </div>
         <div>
+          <div class='tab-toolbar'>
+            <div class='filter-pills'>
+              <button class='filter-pill active' type='button' onclick="filterRemediation('all', this)">All ($($fixList.Count))</button>
+              <button class='filter-pill' type='button' onclick="filterRemediation('auto', this)">Auto-Updatable Memory ($remAutoCount)</button>
+              <button class='filter-pill' type='button' onclick="filterRemediation('manual', this)">Manual Wrapper ($remManualCount)</button>
+              <button class='filter-pill' type='button' onclick="filterRemediation('build', this)">Environment Build ($remBuildCount)</button>
+            </div>
+            <button class='ps-btn' type='button' onclick="copyRemediationTable()">Copy Remediation Table</button>
+          </div>
           <div style='font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:8px;'>Exact Old &rarr; New Change Recommendations ($($fixList.Count))</div>
-          <table>
-            <thead><tr><th>Application</th><th>Property / Component</th><th>Old Server</th><th>New Server</th><th>Required Change</th></tr></thead>
+          <table id='remediationTable'>
+            <thead><tr><th>Category</th><th>Application</th><th>Property / Component</th><th>Old Server</th><th>New Server</th><th>Required Change</th></tr></thead>
             <tbody>$fixRowsHtml</tbody>
           </table>
         </div>
@@ -3339,6 +4264,15 @@ $btnExportHtml.Add_Click({
             "$($data.WrapperPassCount)/$($data.MatchedPairs.Count) PASS"
         }
         $diffHeroText = if ($data.SingleServerMode) { "N/A" } else { [string]$totalDiffs }
+        $memoryHeroText = if ($data.SingleServerMode) { "N/A" } else { "$($data.MemoryMatchedCount)/$($data.MemoryTotalMrtCount)" }
+        $heroClass = "hero"
+        if ($data.Recommendation -match "WARNINGS|OBSERVATIONS") { $heroClass = "hero hero-warn" }
+        elseif ($data.Recommendation -match "REVIEW") { $heroClass = "hero hero-fail" }
+        $memoryHeroValClass = if ($data.SingleServerMode -or $data.MemoryDifferenceCount -eq 0) { "hero-stat-value" } else { "hero-stat-value warn" }
+        $wrapHeroValClass = if ($data.WrapperOk) { "hero-stat-value" } else { "hero-stat-value warn" }
+        $failHeroValClass = if ($data.FailCount -eq 0) { "hero-stat-value" } else { "hero-stat-value fail" }
+        $execScopeText = if ($data.SingleServerMode) { "Server: $($data.NewServer)" } else { "Reference: $($data.OldServer) -> Target: $($data.NewServer)" }
+        $execSummaryJsText = ("ENVIRONMENT VALIDATION SUMMARY (v$ToolVersion)\nCustomer: $($data.Customer)\n$execScopeText\nApps: $appHeroText | Memory: $memoryHeroText | Wrappers: $($data.WrapperPassCount)/$($data.MatchedPairs.Count) | Failed Sections: $($data.FailCount)\nDecision: $($data.Recommendation)").Replace("'", "\'")
 
         $htmlContent = @"
 <!DOCTYPE html>
@@ -3363,6 +4297,8 @@ $btnExportHtml.Add_Click({
     --emerald-main: #10b981;
     --emerald-glow: rgba(16, 185, 129, 0.22);
     --hero-bg: linear-gradient(135deg, #022c22 0%, #064e3b 50%, #065f46 100%);
+    --hero-warn-bg: linear-gradient(135deg, #2b1803 0%, #5c3106 55%, #78350f 100%);
+    --hero-fail-bg: linear-gradient(135deg, #2a070b 0%, #581018 55%, #7f1d1d 100%);
     --heat-pass-bg: #022c22;
     --heat-pass-bdr: #059669;
     --heat-pass-txt: #34d399;
@@ -3397,6 +4333,14 @@ $btnExportHtml.Add_Click({
     color: #fff;
     border-bottom: 2px solid var(--emerald-main);
   }
+  .hero.hero-warn {
+    background: var(--hero-warn-bg);
+    border-bottom-color: #f59e0b;
+  }
+  .hero.hero-fail {
+    background: var(--hero-fail-bg);
+    border-bottom-color: #ef4444;
+  }
   .hero-inner {
     max-width: min(1360px, 94vw);
     margin: 0 auto;
@@ -3420,22 +4364,37 @@ $btnExportHtml.Add_Click({
     align-items: center;
     gap: 8px;
   }
+  .hero.hero-fail .hero-brand { color: #fecaca; }
+  .hero.hero-warn .hero-brand { color: #fde68a; }
   .hero-meta {
     display: flex;
     align-items: center;
-    gap: 16px;
+    gap: 14px;
     font-size: 12px;
-    color: #a7f3d0;
+    color: #e2e8f0;
     flex-wrap: wrap;
   }
-  .hero-meta strong { color: #ecfdf5; }
+  .hero-meta strong { color: #ffffff; }
+  .hero-action-btn {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    color: #f8fafc;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .hero-action-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: #ffffff;
+  }
 
   .hero-content {
     display: flex;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: 24px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 18px;
   }
   .hero-verdict-text {
     font-size: clamp(26px, 3.2vw, 36px);
@@ -3443,27 +4402,40 @@ $btnExportHtml.Add_Click({
     letter-spacing: -0.5px;
     line-height: 1.1;
     color: #ecfdf5;
-    text-shadow: 0 0 20px rgba(52, 211, 153, 0.4);
+    text-shadow: 0 0 20px rgba(52, 211, 153, 0.35);
+  }
+  .hero.hero-fail .hero-verdict-text {
+    color: #fef2f2;
+    text-shadow: 0 0 20px rgba(248, 113, 113, 0.35);
+  }
+  .hero.hero-warn .hero-verdict-text {
+    color: #fffbeb;
+    text-shadow: 0 0 20px rgba(251, 191, 36, 0.35);
   }
   .hero-sub {
     font-size: 12.5px;
-    color: #a7f3d0;
+    color: #cbd5e1;
     margin-top: 8px;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.4px;
   }
   .hero-stats {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 12px;
-    flex-wrap: wrap;
+    width: 100%;
+  }
+  @media (max-width: 900px) {
+    .hero-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 500px) {
+    .hero-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .hero-stat {
     text-align: center;
-    min-width: 84px;
     background: rgba(0, 0, 0, 0.35);
-    padding: 10px 14px;
+    padding: 12px 10px;
     border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    flex: 1 1 auto;
+    border: 1px solid rgba(255, 255, 255, 0.14);
   }
   .hero-stat-value {
     font-size: 22px;
@@ -3471,12 +4443,14 @@ $btnExportHtml.Add_Click({
     line-height: 1;
     color: #34d399;
   }
+  .hero-stat-value.warn { color: #fbbf24; }
+  .hero-stat-value.fail { color: #f87171; }
   .hero-stat-label {
     font-size: 10.5px;
     font-weight: 800;
     letter-spacing: 1px;
     text-transform: uppercase;
-    color: #a7f3d0;
+    color: #cbd5e1;
     margin-top: 5px;
   }
 
@@ -3525,6 +4499,12 @@ $btnExportHtml.Add_Click({
     background: var(--heat-pass-bg);
     border: 1.5px solid var(--heat-pass-bdr);
     box-shadow: 0 0 16px var(--emerald-glow);
+    cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+  }
+  .heat-cell:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 20px rgba(16, 185, 129, 0.32);
   }
   .heat-cell.heat-warn {
     background: #451a03;
@@ -3578,14 +4558,21 @@ $btnExportHtml.Add_Click({
   /* -- 3-Column Layout (Scope, Checklist, AMQ) ---------- */
   .cols-3 {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 18px;
     margin-bottom: 22px;
-    align-items: start;
+    align-items: stretch;
+  }
+  .cols-3 .section {
+    height: 330px;
+  }
+  @media (max-width: 1024px) {
+    .cols-3 { grid-template-columns: 1fr; }
+    .cols-3 .section { height: auto; max-height: 360px; }
   }
 
   .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 20px; margin-bottom: 22px; align-items: start; }
-  @media (max-width: 500px) { .cols, .cols-3 { grid-template-columns: 1fr; } }
+  @media (max-width: 500px) { .cols { grid-template-columns: 1fr; } }
 
   .section {
     border: 1px solid var(--border-color);
@@ -3596,7 +4583,8 @@ $btnExportHtml.Add_Click({
     flex-direction: column;
   }
   .section-head {
-    padding: 13px 18px;
+    padding: 11px 16px;
+    min-height: 42px;
     font-size: 11.5px;
     font-weight: 800;
     color: var(--text-muted);
@@ -3604,35 +4592,79 @@ $btnExportHtml.Add_Click({
     border-bottom: 1px solid var(--border-color);
     letter-spacing: 1px;
     text-transform: uppercase;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
   }
-  .section-body { padding: 16px 18px; flex: 1; }
+  .section-body {
+    padding: 14px 16px;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Filter Pills & Toolbar */
+  .filter-pills { display: flex; gap: 5px; flex-wrap: wrap; }
+  .filter-pill {
+    background: #111827;
+    border: 1px solid #374151;
+    color: #9ca3af;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 12px;
+    cursor: pointer;
+    text-transform: none;
+    letter-spacing: 0.2px;
+    transition: all 0.12s;
+  }
+  .filter-pill:hover { color: #f9fafb; border-color: #6b7280; }
+  .filter-pill.active { background: #064e3b; color: #34d399; border-color: #059669; }
+  .tab-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+  }
+  .search-input {
+    background: #111827;
+    border: 1px solid #374151;
+    color: #f9fafb;
+    font-size: 12px;
+    padding: 6px 11px;
+    border-radius: 6px;
+    min-width: 220px;
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--emerald-main); }
 
   /* Checklist / Action Required Items */
   .checklist-grid {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    max-height: 320px;
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding-right: 8px;
+    padding-right: 6px;
     scrollbar-width: thin;
     scrollbar-color: #374151 var(--bg-subtle);
   }
-  .checklist-grid::-webkit-scrollbar {
-    width: 8px;
-  }
-  .checklist-grid::-webkit-scrollbar-track {
-    background: var(--bg-subtle);
-    border-radius: 8px;
-  }
-  .checklist-grid::-webkit-scrollbar-thumb {
-    background: #374151;
-    border-radius: 8px;
-  }
-  .checklist-grid::-webkit-scrollbar-thumb:hover {
-    background: #4b5563;
-  }
+  .checklist-grid::-webkit-scrollbar { width: 8px; }
+  .checklist-grid::-webkit-scrollbar-track { background: var(--bg-subtle); border-radius: 8px; }
+  .checklist-grid::-webkit-scrollbar-thumb { background: #374151; border-radius: 8px; }
+  .checklist-grid::-webkit-scrollbar-thumb:hover { background: #4b5563; }
   .check-item {
     display: flex;
     align-items: center;
@@ -3640,10 +4672,15 @@ $btnExportHtml.Add_Click({
     padding: 9px 12px;
     background: var(--bg-subtle);
     border: 1px solid var(--border-color);
+    border-left: 3px solid #475569;
     border-radius: 8px;
     font-size: 12px;
     font-weight: 600;
   }
+  .check-item.sev-fail { border-left-color: #ef4444; }
+  .check-item.sev-warn { border-left-color: #f59e0b; }
+  .check-item.sev-pass { border-left-color: #10b981; }
+  .check-item.sev-info { border-left-color: #38bdf8; }
   .check-icon {
     width: 20px;
     height: 20px;
@@ -3697,44 +4734,80 @@ $btnExportHtml.Add_Click({
     border-bottom: 1px solid #1e293b;
   }
   .wrap-prop-row:last-child { border-bottom: none; }
-  .wrap-prop-name { color: #94a3b8; font-weight: 600; }
-  .wrap-prop-val { font-family: 'Cascadia Code', Consolas, monospace; color: #f1f5f9; font-weight: 700; }
+  .wrap-prop-row.diff-row { background: rgba(239, 68, 68, 0.08); }
+  .wrap-prop-name { color: #94a3b8; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .wrap-prop-val { font-family: 'Cascadia Code', Consolas, monospace; color: #f1f5f9; font-weight: 700; text-align: right; }
   .wrap-special {
     background: rgba(16, 185, 129, 0.08);
     border-left: 3px solid var(--emerald-main);
   }
+  .tag-auto {
+    font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 4px;
+    background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); text-transform: uppercase;
+  }
+  .tag-pass {
+    font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 4px;
+    background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); text-transform: uppercase;
+  }
+  .tag-manual {
+    font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 4px;
+    background: rgba(251, 191, 36, 0.15); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.35); text-transform: uppercase;
+  }
+  .tag-build {
+    font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 4px;
+    background: rgba(168, 85, 247, 0.15); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.35); text-transform: uppercase;
+  }
 
   /* Scope Tags */
-  .scope-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+  .scope-tags {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    height: 100%;
+    align-content: stretch;
+  }
   .scope-tag {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 12px;
-    font-size: 12px;
+    padding: 8px 10px;
+    font-size: 11.5px;
     font-weight: 700;
     color: var(--text-primary);
     background: var(--bg-subtle);
     border-radius: 6px;
     border: 1px solid var(--border-color);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .scope-tag .dot { color: var(--emerald-main); font-size: 13px; }
+  .scope-tag .dot { color: var(--emerald-main); font-size: 13px; flex-shrink: 0; }
 
   /* AMQ Grid */
-  .amq-grid { display: flex; flex-direction: column; gap: 8px; }
+  .amq-grid { display: flex; flex-direction: column; gap: 10px; height: 100%; }
   .amq-row {
+    flex: 1;
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 9px 14px;
+    padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid var(--border-color);
     background: var(--bg-subtle);
     text-decoration: none;
     transition: all 0.15s;
-    font-size: 12.5px;
+    font-size: 12px;
+    min-width: 0;
   }
   .amq-row:hover { background: var(--bg-card-hover); border-color: var(--emerald-main); }
+  .amq-row.amq-disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .amq-row.amq-disabled:hover {
+    background: var(--bg-subtle);
+    border-color: var(--border-color);
+  }
   .amq-row.listening {
     background: var(--heat-pass-bg);
     border-color: var(--heat-pass-bdr);
@@ -3744,9 +4817,10 @@ $btnExportHtml.Add_Click({
     font-size: 10px;
     font-weight: 900;
     letter-spacing: 0.5px;
-    padding: 3px 8px;
+    padding: 4px 8px;
     border-radius: 4px;
-    min-width: 40px;
+    white-space: nowrap;
+    flex-shrink: 0;
     text-align: center;
   }
   .ae-prod { background: #450a0a; color: #f87171; border: 1px solid #7f1d1d; }
@@ -3754,10 +4828,13 @@ $btnExportHtml.Add_Click({
   .ae-dev  { background: #172554; color: #93c5fd; border: 1px solid #1e40af; }
   .amq-url-text {
     font-family: 'Cascadia Code', Consolas, monospace;
-    font-size: 12.5px;
+    font-size: 11.5px;
     color: var(--text-secondary);
     flex: 1;
-    word-break: break-all;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .amq-row.listening .amq-url-text { color: var(--heat-pass-txt); font-weight: 700; }
   .amq-status-tag {
@@ -3766,8 +4843,10 @@ $btnExportHtml.Add_Click({
     color: var(--emerald-main);
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     letter-spacing: 0.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .live-dot {
     display: inline-block;
@@ -3959,6 +5038,36 @@ $btnExportHtml.Add_Click({
   .p-pass { background: #064e3b; color: #34d399; font-weight: 800; padding: 1px 6px; border-radius: 3px; }
   .p-warn { background: #451a03; color: #fbbf24; font-weight: 800; padding: 1px 6px; border-radius: 3px; }
 
+  .ps-select {
+    background: #111827;
+    border: 1px solid #374151;
+    color: #e5e7eb;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 6px;
+    outline: none;
+  }
+  .toast {
+    position: fixed;
+    bottom: 24px;
+    right: 24px;
+    background: #064e3b;
+    color: #ecfdf5;
+    border: 1px solid #10b981;
+    padding: 10px 16px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 700;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+    z-index: 9999;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
   /* -- Footer -------------------------------------------- */
   .footer {
     text-align: center;
@@ -3985,7 +5094,7 @@ $btnExportHtml.Add_Click({
 <body>
 
   <!-- -- Hero Banner ------------------------------------ -->
-  <div class="hero">
+  <div class="$heroClass">
     <div class="hero-inner">
       <div class="hero-top">
         <div class="hero-brand">
@@ -3995,13 +5104,15 @@ $btnExportHtml.Add_Click({
         <div class="hero-meta">
           <span><strong>Generated:</strong> $($data.Timestamp)</span>
           <span><strong>Duration:</strong> $($data.Duration)s</span>
-          <span><strong>Mode:</strong> Strictly Read-Only</span>
+          <span><strong>Mode:</strong> Read Validation / Approved Memory Update</span>
+          <button class="hero-action-btn" type="button" onclick="window.print()">Print / PDF</button>
+          <button class="hero-action-btn" type="button" onclick="copyExecSummary()">Copy Summary</button>
         </div>
       </div>
       <div class="hero-content">
         <div>
           <div class="hero-verdict-text">$($data.Recommendation)</div>
-          <div class="hero-sub">&#10003; READ ONLY VALIDATION &bull; NO FILES MODIFIED &bull; NO SERVICES RESTARTED &bull; NO CONFIGURATION CHANGED</div>
+          <div class="hero-sub">Validation is read-only. Memory updates require explicit approval. No services are restarted.</div>
         </div>
         <div class="hero-stats">
           <div class="hero-stat">
@@ -4009,7 +5120,11 @@ $btnExportHtml.Add_Click({
             <div class="hero-stat-label">$appHeroLabel</div>
           </div>
           <div class="hero-stat">
-            <div class="hero-stat-value">$($data.WrapperPassCount)/$($data.MatchedPairs.Count)</div>
+            <div class="$memoryHeroValClass">$memoryHeroText</div>
+            <div class="hero-stat-label">MEMORY MATCH</div>
+          </div>
+          <div class="hero-stat">
+            <div class="$wrapHeroValClass">$($data.WrapperPassCount)/$($data.MatchedPairs.Count)</div>
             <div class="hero-stat-label">$wrapperHeroLabel</div>
           </div>
           <div class="hero-stat">
@@ -4021,8 +5136,8 @@ $btnExportHtml.Add_Click({
             <div class="hero-stat-label">DIFFS</div>
           </div>
           <div class="hero-stat">
-            <div class="hero-stat-value">$($data.FailCount)</div>
-            <div class="hero-stat-label">FAILURES</div>
+            <div class="$failHeroValClass">$($data.FailCount)</div>
+            <div class="hero-stat-label">FAILED SECTIONS</div>
           </div>
         </div>
       </div>
@@ -4046,32 +5161,37 @@ $btnExportHtml.Add_Click({
 
     <!-- -- Status Heatmap -------------------------------- -->
     <div class="heatmap">
-      <div class="heat-cell $mrtHeatClass">
+      <div class="heat-cell $mrtHeatClass" onclick="jumpToTab('services')" title="View Services">
         <div class="heat-icon">$mrtHeatIcon</div>
         <div class="heat-name">Application Discovery</div>
         <div class="heat-detail">$mrtHeatText</div>
       </div>
-      <div class="heat-cell $svcHeatClass">
+      <div class="heat-cell $svcHeatClass" onclick="jumpToTab('services')" title="View Services">
         <div class="heat-icon">$svcHeatIcon</div>
         <div class="heat-name">Services</div>
         <div class="heat-detail">$svcHeatText</div>
       </div>
-      <div class="heat-cell $dirHeatClass">
+      <div class="heat-cell $memHeatClass" onclick="jumpToWrapperMemory()" title="View Memory Configuration">
+        <div class="heat-icon">$memHeatIcon</div>
+        <div class="heat-name">Memory Configuration</div>
+        <div class="heat-detail">$memHeatText</div>
+      </div>
+      <div class="heat-cell $dirHeatClass" onclick="jumpToTab('diffs')" title="View Environment Differences">
         <div class="heat-icon">$dirHeatIcon</div>
         <div class="heat-name">Folders &amp; Temp</div>
-        <div class="heat-detail">All Present</div>
+        <div class="heat-detail">$dirHeatText</div>
       </div>
-      <div class="heat-cell $envHeatClass">
+      <div class="heat-cell $envHeatClass" onclick="jumpToTab('terminal')" title="View Environment Details">
         <div class="heat-icon">$envHeatIcon</div>
         <div class="heat-name">Environment</div>
         <div class="heat-detail">Java8 Verified</div>
       </div>
-      <div class="heat-cell $wrapHeatClass">
+      <div class="heat-cell $wrapHeatClass" onclick="jumpToTab('wrapper')" title="View Wrapper Config">
         <div class="heat-icon">$wrapHeatIcon</div>
         <div class="heat-name">Wrapper Config</div>
         <div class="heat-detail">$wrapHeatText</div>
       </div>
-      <div class="heat-cell $critHeatClass">
+      <div class="heat-cell $critHeatClass" onclick="jumpToTab('signatures')" title="View Operational Findings">
         <div class="heat-icon">$critHeatIcon</div>
         <div class="heat-name">Operational Findings</div>
         <div class="heat-detail">$critHeatText</div>
@@ -4092,15 +5212,24 @@ $btnExportHtml.Add_Click({
             <span class="scope-tag"><span class="dot">&#9679;</span> Environment &amp; Java</span>
             <span class="scope-tag"><span class="dot">&#9679;</span> $accountScopeLabel</span>
             <span class="scope-tag"><span class="dot">&#9679;</span> Operational Findings</span>
-            <span class="scope-tag"><span class="dot">&#9679;</span> GGSVC MuleDeploy</span>
+            <span class="scope-tag"><span class="dot">&#9679;</span> JMX / RMI Collision</span>
+            <span class="scope-tag"><span class="dot">&#9679;</span> Log Freshness</span>
           </div>
         </div>
       </div>
 
       <div class="section">
-        <div class="section-head">Validation Review</div>
+        <div class="section-head">
+          <span>Validation Review</span>
+          <div class="filter-pills">
+            <button class="filter-pill active" type="button" onclick="filterChecklist('all', this)">All ($chkAllCount)</button>
+            <button class="filter-pill" type="button" onclick="filterChecklist('fail', this)">Fail ($chkFailCount)</button>
+            <button class="filter-pill" type="button" onclick="filterChecklist('warn', this)">Warn ($chkWarnCount)</button>
+            <button class="filter-pill" type="button" onclick="filterChecklist('pass', this)">Pass ($chkPassCount)</button>
+          </div>
+        </div>
         <div class="section-body">
-          <div class="checklist-grid">
+          <div class="checklist-grid" id="checklistGrid">
             $actionItemsHtml
           </div>
         </div>
@@ -4117,28 +5246,28 @@ $btnExportHtml.Add_Click({
     </div>
 
     <!-- -- Tabbed Detail View ---------------------------- -->
-    <div class="tabs-container">
+    <div class="tabs-container" id="detailTabs">
       $manualResolutionBannerHtml
       <div class="tabs-nav">
-        <button class="tab-btn active" type="button" onclick="showTab('signatures', this)">
+        <button class="tab-btn active" type="button" data-tab="signatures" onclick="showTab('signatures', this)">
           Operational Findings <span class="b-count $(if ($data.TotalCritical -gt 0) { 'bc-warn' } else { 'bc-pass' })">$($data.TotalCritical)</span>
         </button>
-        <button class="tab-btn" type="button" onclick="showTab('logs', this)">
+        <button class="tab-btn" type="button" data-tab="logs" onclick="showTab('logs', this)">
           Logs <span class="b-count $(if (@($data.ActionableLogs | Where-Object { $_.Fatals -gt 0 }).Count -gt 0) { 'bc-warn' } else { 'bc-info' })">$appWarningCount Apps</span>
         </button>
-        <button class="tab-btn" type="button" onclick="showTab('services', this)">
+        <button class="tab-btn" type="button" data-tab="services" onclick="showTab('services', this)">
           Services <span class="b-count bc-pass">$($data.NewData.Applications.Count)</span>
         </button>
-        <button class="tab-btn" type="button" onclick="showTab('wrapper', this)">
+        <button class="tab-btn" type="button" data-tab="wrapper" onclick="showTab('wrapper', this)">
           Wrapper Config <span class="b-count bc-pass">$wrapperTabText</span>
         </button>
-        <button class="tab-btn" type="button" onclick="showTab('diffs', this)">
-          Differences <span class="b-count bc-pass">$totalDiffs</span>
+        <button class="tab-btn" type="button" data-tab="diffs" onclick="showTab('diffs', this)">
+          Environment Differences <span class="b-count bc-pass">$totalDiffs</span>
         </button>
-        <button class="tab-btn" type="button" onclick="showTab('remediation', this)">
+        <button class="tab-btn" type="button" data-tab="remediation" onclick="showTab('remediation', this)">
           Remediation <span class="b-count $(if ($remCount -gt 0) { 'bc-warn' } else { 'bc-pass' })">$remCount</span>
         </button>
-        <button class="tab-btn" type="button" onclick="showTab('terminal', this)">
+        <button class="tab-btn" type="button" data-tab="terminal" onclick="showTab('terminal', this)">
           Terminal Output
         </button>
       </div>
@@ -4148,7 +5277,11 @@ $btnExportHtml.Add_Click({
         $(if ($data.TotalCritical -eq 0) {
             "<div class='clean-row'>&#10003; All $($m.CriticalList.Count) operational patterns checked: 0 occurrences detected.</div>"
         } else { "" })
-        <table style="margin-top:14px;">
+        <div class="tab-toolbar" style="margin-top:14px;">
+          <span style="font-size:12px;color:var(--text-secondary);">Active log operational patterns scanned across running MRTs (last $RecentWindowHours hours).</span>
+          <input class="search-input" type="text" placeholder="Filter patterns..." oninput="filterTableRows('sigTable', this.value)">
+        </div>
+        <table id="sigTable">
           <thead><tr><th>Pattern</th><th>Active Log</th><th>Older Log</th><th>Status</th></tr></thead>
           <tbody>
             $critRows
@@ -4158,12 +5291,12 @@ $btnExportHtml.Add_Click({
 
       <!-- Tab: Logs -->
       <div id="tab-logs" class="tab-pane">
-        <div style="background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.3);border-radius:6px;padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;gap:10px;font-size:12px;color:#cbd5e1;">
-          <span style="color:#60a5fa;font-size:16px;">&#8505;</span>
-          <span>$(if ($data.TotalCritical -gt 0) { "<strong>Operational Findings: $($data.TotalCritical)</strong> in active log files" } else { "<strong>No recent operational findings detected</strong>" })</span>
+        <div style="background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.3);border-radius:6px;padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:#cbd5e1;flex-wrap:wrap;">
+          <span><span style="color:#60a5fa;font-size:16px;margin-right:6px;">&#8505;</span>$(if ($data.TotalCritical -gt 0) { "<strong>Operational Findings: $($data.TotalCritical)</strong> in active log files" } else { "<strong>No recent operational findings detected</strong>" })</span>
+          <input class="search-input" type="text" placeholder="Filter app or log file..." oninput="filterTableRows('logsTable', this.value)">
         </div>
         $logAppListHtml
-        <table>
+        <table id="logsTable">
           <thead><tr><th>Application</th><th>Active Log File</th><th>Errors</th><th>Fatals</th><th>Exceptions</th><th>Visual Breakdown</th><th>Status</th></tr></thead>
           <tbody>
             $logRows
@@ -4210,11 +5343,19 @@ $btnExportHtml.Add_Click({
               <span>$($data.NewServer) &gt; env-validation-v$($ToolVersion.Replace('.','_')).log</span>
             </div>
             <div class="ps-actions">
+              <select class="ps-select" onchange="jumpToTerminalSection(this.value)">
+                <option value="">Jump to Section...</option>
+                <option value="QUICK SUMMARY">Quick Summary</option>
+                <option value="TARGET SERVICE">2. Services &amp; Accounts</option>
+                <option value="ACTIVE MQ">ActiveMQ &amp; Ports</option>
+                <option value="9. FINDINGS">9. Findings &amp; Actions</option>
+                <option value="10. FINAL">10. Final Result</option>
+              </select>
               <button class="ps-btn" type="button" onclick="window.print()">Print / PDF</button>
               <button class="ps-btn" type="button" onclick="copyPSTerminalText()">Copy Terminal Output</button>
             </div>
           </div>
-          <div class="ps-terminal-body">
+          <div class="ps-terminal-body" id="psTerminalBody">
             <pre class="ps-code" id="psTerminalOutput">$safeFullText</pre>
           </div>
         </div>
@@ -4222,12 +5363,22 @@ $btnExportHtml.Add_Click({
     </div>
 
     <div class="footer">
-      Environment Validation Tool v$ToolVersion &bull; JDA Connect Validation Framework &bull; Strictly Read-Only
+      Environment Validation Tool v$ToolVersion &bull; JDA Connect Validation Framework &bull; Validation is read-only. Memory updates require explicit approval. No services are restarted.
     </div>
 
   </div><!-- .container -->
 
+  <div class="toast" id="toastBox">Copied to clipboard</div>
+
 <script>
+function showToast(msg) {
+  var t = document.getElementById('toastBox');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(function() { t.classList.remove('show'); }, 2400);
+}
+
 function showTab(name, btn) {
   document.querySelectorAll('.tab-pane').forEach(function(p) { p.classList.remove('active'); });
   document.querySelectorAll('.tab-btn').forEach(function(b) { b.classList.remove('active'); });
@@ -4235,20 +5386,118 @@ function showTab(name, btn) {
   btn.classList.add('active');
 }
 
+function jumpToTab(name) {
+  var btn = document.querySelector('.tab-btn[data-tab="' + name + '"]');
+  if (btn) {
+    showTab(name, btn);
+    document.getElementById('detailTabs').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function jumpToWrapperMemory() {
+  var btn = document.querySelector('.tab-btn[data-tab="wrapper"]');
+  if (btn) {
+    showTab('wrapper', btn);
+    window._wrapperFilter = 'memory';
+    var pills = document.querySelectorAll('#tab-wrapper .filter-pill');
+    pills.forEach(function(p) { p.classList.remove('active'); });
+    if (pills.length >= 3) { pills[2].classList.add('active'); }
+    applyWrapperFilters();
+    document.getElementById('detailTabs').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function filterChecklist(sev, btn) {
+  btn.parentElement.querySelectorAll('.filter-pill').forEach(function(b) { b.classList.remove('active'); });
+  btn.classList.add('active');
+  document.querySelectorAll('#checklistGrid .check-item').forEach(function(item) {
+    item.style.display = (sev === 'all' || item.getAttribute('data-sev') === sev) ? 'flex' : 'none';
+  });
+}
+
+window._wrapperFilter = 'all';
+function applyWrapperFilters() {
+  var qEl = document.getElementById('wrapperSearch');
+  var q = qEl ? (qEl.value || '').toLowerCase() : '';
+  document.querySelectorAll('#wrapperGrid .wrap-card').forEach(function(card) {
+    var hasIssues = card.getAttribute('data-issues') === 'true';
+    var hasMem = card.getAttribute('data-memory') === 'true';
+    var name = (card.getAttribute('data-name') || '').toLowerCase();
+    var modeOk = (window._wrapperFilter === 'all') ||
+                 (window._wrapperFilter === 'issues' && hasIssues) ||
+                 (window._wrapperFilter === 'memory' && hasMem);
+    var searchOk = (!q || name.indexOf(q) !== -1);
+    card.style.display = (modeOk && searchOk) ? '' : 'none';
+  });
+}
+
+function filterWrapperCards(mode, btn) {
+  btn.parentElement.querySelectorAll('.filter-pill').forEach(function(b) { b.classList.remove('active'); });
+  btn.classList.add('active');
+  window._wrapperFilter = mode;
+  applyWrapperFilters();
+}
+
+function filterWrapperSearch() {
+  applyWrapperFilters();
+}
+
+function filterTableRows(tableId, query) {
+  var q = (query || '').toLowerCase();
+  document.querySelectorAll('#' + tableId + ' tbody tr').forEach(function(row) {
+    row.style.display = (!q || row.textContent.toLowerCase().indexOf(q) !== -1) ? '' : 'none';
+  });
+}
+
+function filterRemediation(cat, btn) {
+  btn.parentElement.querySelectorAll('.filter-pill').forEach(function(b) { b.classList.remove('active'); });
+  btn.classList.add('active');
+  document.querySelectorAll('#remediationTable tbody tr').forEach(function(row) {
+    row.style.display = (cat === 'all' || row.getAttribute('data-cat') === cat) ? '' : 'none';
+  });
+}
+
+function copyExecSummary() {
+  var text = '$execSummaryJsText';
+  navigator.clipboard.writeText(text).then(function() { showToast('Executive summary copied!'); });
+}
+
+function copyRemediationTable() {
+  var lines = ['Category | Application | Property | Old | New | Required'];
+  document.querySelectorAll('#remediationTable tbody tr').forEach(function(row) {
+    if (row.style.display !== 'none') {
+      var cells = Array.prototype.map.call(row.children, function(td) { return td.innerText.replace(/\s+/g, ' ').trim(); });
+      lines.push(cells.join(' | '));
+    }
+  });
+  navigator.clipboard.writeText(lines.join('\n')).then(function() { showToast('Remediation table copied!'); });
+}
+
 function copyPSTerminalText() {
   var el = document.getElementById('psTerminalOutput');
   var text = el.innerText || el.textContent;
   var mdText = "```\n" + text + "\n```";
   navigator.clipboard.writeText(mdText).then(function() {
-    alert('Terminal report copied with code block formatting (straight alignment in Teams & Tickets)!');
+    showToast('Terminal report copied with code block formatting!');
   }).catch(function() {
     var range = document.createRange();
     range.selectNode(el);
     window.getSelection().removeAllRanges();
     window.getSelection().addRange(range);
     document.execCommand('copy');
-    alert('Terminal report copied to clipboard!');
+    showToast('Terminal report copied to clipboard!');
   });
+}
+
+function jumpToTerminalSection(marker) {
+  if (!marker) return;
+  var pre = document.getElementById('psTerminalOutput');
+  var body = document.getElementById('psTerminalBody');
+  var idx = pre.innerText.indexOf(marker);
+  if (idx >= 0) {
+    var lineCount = pre.innerText.substring(0, idx).split('\n').length - 1;
+    body.scrollTop = Math.max(0, lineCount * 19 - 20);
+  }
 }
 </script>
 </body>
@@ -4256,7 +5505,7 @@ function copyPSTerminalText() {
 "@
 
         $htmlContent | Set-Content -Path $file -Encoding UTF8 -ErrorAction Stop
-        $statusText.Text = "Executive HTML Dashboard Saved & Opened!"
+        $statusText.Text = "Executive HTML Dashboard Saved && Opened!"
         Start-Process $file
     } catch {
         [System.Windows.Forms.MessageBox]::Show("HTML Export Failed:`n$($_.Exception.Message)", "Error") | Out-Null
