@@ -1,5 +1,10 @@
 # Environment Validation Tool v5
 
+**Status:** Prototype / Draft for Technical Review (not yet approved as a team standard)  
+**Technical Overview Site:** [https://mohit-756.github.io/env-validation/](https://mohit-756.github.io/env-validation/) *(hosted separately in `mohit-756/env-validation`)*
+
+> This tool supports validation and evidence collection. It does not approve production cutover or replace engineering review.
+
 ## Overview
 
 The **Environment Validation Tool v5** is a PowerShell framework for validating and comparing Windows Blue Yonder Connect / Mule environments. It supports:
@@ -17,7 +22,7 @@ The **Environment Validation Tool v5** is a PowerShell framework for validating 
 ## Operating Principle
 
 ### Read / Validate
-**Read / Validate** is strictly read-only. It does not modify files, folders, services, wrapper settings, or environment variables.
+Read-only validation by default, with separately authorized target-side actions. **Read / Validate** does not modify files, folders, services, wrapper settings, or environment variables.
 
 ### Approved Target Actions
 Memory, gMSA, and CPS API actions are separately permission-controlled, restricted to the Target/New server, and never restart services automatically.
