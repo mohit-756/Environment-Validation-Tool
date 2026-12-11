@@ -13,8 +13,8 @@ The **Environment Validation Tool v5** is a PowerShell framework for validating 
 - Reference-to-Target environment comparison
 - Automatic and manual MRT mapping
 - Restricted memory-property updates
-- Staged gMSA installation on the Target server
-- Dynamic CPS API execution from the Target server
+- Staged gMSA installation on the Target / selected server
+- Automatic CPS API functional check during read-only validation
 - Engineering TXT and interactive HTML reports
 
 ---
@@ -25,31 +25,29 @@ The **Environment Validation Tool v5** is a PowerShell framework for validating 
 Read-only validation by default, with separately authorized target-side actions. **Read / Validate** does not modify files, folders, services, wrapper settings, or environment variables.
 
 ### Approved Target Actions
-Memory, gMSA, and CPS API actions are separately permission-controlled, restricted to the Target/New server, and never restart services automatically.
+Memory and gMSA actions are separately permission-controlled, never modify the Reference server, and never restart services automatically.
 
 1. **Apply Memory Updates**
+   - Available only after a valid two-server comparison with eligible differences.
    - Updates only existing Target values for:
      - `wrapper.java.initmemory`
      - `wrapper.java.maxmemory`
      - `-XX:MetaspaceSize`
      - `-XX:MaxMetaspaceSize`
-   - Does not add missing properties.
-   - Does not restart services.
+   - Validates Target hostname, detects stale values changed since validation, and blocks writes when duplicate active entries or duplicate `wrapper.java.additional.<n>` indexes are present.
+   - Preserves original file encoding (`UTF-8 BOM`, `UTF-8`, `UTF-16 LE/BE`) without creating backup files, and verifies saved values post-write.
+   - Does not create missing properties or restart services.
 2. **Configure gMSA**
-   - Discovers gMSA identities dynamically from matched Reference MRT service accounts (`StartName` ending in `$`).
-   - Performs all commands on the Target/New server only.
-   - Follows a mandatory staged process:
-     1. Enable `ActiveDirectory-PowerShell` (`-Online -All -NoRestart`) and write a stage marker (`C:\ProgramData\P2PValidator\P2PValidator-GmsaStage.json`).
-     2. Stop and require a manual Target-server restart.
-     3. After a newer Target boot time confirms the restart, run `Install-ADServiceAccount`.
+   - Discovers potential gMSA identities dynamically from MRT `StartName` values ending in `$` (from matched Reference MRTs in comparison mode, or from the selected server's MRTs in single-server mode).
+   - Executes only on the Target server (comparison mode) or selected server (single-server mode).
+   - Pre-checks whether the `ActiveDirectory` module and `Test-ADServiceAccount` already succeed to avoid unnecessary reboots.
+   - Otherwise follows the mandatory staged process:
+     1. Enable `ActiveDirectory-PowerShell` (`-Online -All -NoRestart`) and write a stage marker (`%ProgramData%\P2PValidator\P2PValidator-GmsaStage.json`).
+     2. Stop and require a manual server restart.
+     3. After a newer server boot time confirms the restart, run `Install-ADServiceAccount`.
      4. Run `Test-ADServiceAccount`.
-   - Does not change Mule service Log On As accounts.
+   - Does not modify Mule service Log On As accounts.
    - Does not restart the server or Mule services automatically.
-3. **Run CPS API**
-   - Builds the CPS endpoint dynamically from Target configuration (`-Dcps.protocol`, `-Dcps.host`, `-Dcps.port`, `-Dcps.label`) and Target/UI `CPS App` + `CPS Env`.
-   - Executes HTTP `GET` requests from the Target/New server.
-   - Groups duplicate URLs and executes each unique URL once.
-   - Does not modify CPS or wrapper configuration.
 
 ---
 
@@ -81,49 +79,43 @@ V5 reports:
 - Listener ports (`11080`, `31080`, `51080`)
 - Explicit warning reason
 
-### 4. CPS Functional Execution
-V5 supplements wrapper comparison with a dynamic CPS API call:
+### 4. CPS Functional Validation
+During `Read / Validate`, V5 performs a read-only HTTP `GET` health check on the Target/selected server using the fixed pattern and server-prefix mapping (`ts` → `Test`, `dv` → `Dev`, `pr` → `Prod`):
 ```text
-<protocol>://<host>:<port>/cps/api/v1/application/<application>/properties?environment=<environment>&label=<label>
+http://<target-server>:9811/cps/api/v1/application/ji/properties?environment=<Test|Dev|Prod>&label=master
 ```
-Example only:
-```text
-http://dvbc292402001:9811/cps/api/v1/application/ji/properties?environment=Test&label=master
-```
-The actual values are dynamic.
+If the server hostname does not start with `ts`, `dv`, or `pr`, or if the endpoint is unreachable or empty, CPS validation is reported as `WARNING` without failing comparison parity by itself.
 
 ### 5. gMSA Configuration
-V5 discovers accounts ending in `$` from matched Reference MRT `StartName` values (e.g., `DOMAIN\bg87pr17$` → `bg87pr17$`).
-
-Target-only staged commands:
+V5 treats MRT service accounts ending in `$` as potential gMSA identities (e.g., `DOMAIN\sample-app$` → `sample-app$`) and runs target-side staged configuration only after explicit approval:
 ```powershell
 Enable-WindowsOptionalFeature -FeatureName ActiveDirectory-Powershell -Online -All -NoRestart
-# Manual Target server reboot required
-Install-ADServiceAccount -Identity "bg87pr17$"
-Test-ADServiceAccount -Identity "bg87pr17$"
+# Manual Target server reboot required when AD module is not yet installed/verified
+Install-ADServiceAccount -Identity "sample-app$"
+Test-ADServiceAccount -Identity "sample-app$"
 ```
-Steps 3 and 4 are blocked until a newer Target-server boot time confirms the restart.
+Steps 3 and 4 are blocked until a newer server boot time confirms the restart (unless the pre-check finds the AD module and `Test-ADServiceAccount` already succeeding).
 
 ---
 
 ## Reports and Outputs
 
 - **Engineering TXT Report**: `EnvValidation_v5_<Customer>_<Timestamp>.txt`
-  - Includes validation results plus any separately executed Memory update evidence, gMSA stage evidence, and CPS API results.
+  - Includes validation results plus any separately executed Memory update or gMSA stage execution output.
 - **Executive HTML Dashboard**: `EnvValidation_v5_<Customer>_<Timestamp>.html`
   - Includes verdict banner, memory configuration summary, status heatmap, validation review, service and wrapper details, environment differences, categorized remediation, terminal output, and Print/PDF support.
 
 ---
 
 ## Enhanced Operator Interface
-- Resizable/maximizable window
+- Resizable/maximizable desktop window (`Environment Validation Tool v5`)
+- `<-> Swap` button to swap Reference and Target server names
+- `Add / Manage MRT Pairs` dialog when automatic MRT matching does not pair renamed services
 - `Find` and `Find Next` (with `Enter`-key support)
-- `Jump to` section navigation
+- `Jump to` section navigation dropdown
 - `Copy Report` and `Copy Summary`
-- `<-> Swap` servers
-- Dynamic Manual MRT Pair Manager
 - Colored terminal output
-- Separate controlled-action buttons (`Read / Validate`, `Apply Memory Updates`, `Configure gMSA`, `Run CPS API`)
+- Bottom action bar (`Read / Validate`, `Apply Memory Updates`, `Configure gMSA`, `Export HTML`, `Export TXT`, `Copy Summary`, `Clear`)
 
 ---
 
@@ -158,5 +150,5 @@ V5 does not:
 ## Author & Release Status
 - **Author:** Mohit Cheedella (CW)
 - **Version:** 5.0
-- **Release Status:** Stable release candidate
-- **Mode:** Read validation with explicit, restricted Target actions
+- **Release Status:** Prototype / Draft for Technical Review
+- **Mode:** Read-only validation by default, with separately authorized target-side actions
